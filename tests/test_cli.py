@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from mcp_audit.cli import main
+from mcp_audit.cli import build_parser, main
 from mcp_audit.formatters import format_json, format_markdown, format_sarif, format_table
 from mcp_audit.models import AuditReport, ConfigFile, Finding, Severity
 
@@ -213,3 +213,27 @@ def test_cli_probe_sort_and_baseline_workflow(tmp_path: Path, capsys) -> None:
     assert code3 == 1
     data3 = json.loads(capsys.readouterr().out)
     assert any(f["rule_id"] == "MA106" for f in data3["findings"])
+
+
+def test_cli_quiet_prints_summary_only(tmp_path: Path, capsys) -> None:
+    cfg = tmp_path / ".mcp.json"
+    cfg.write_text(
+        '{"mcpServers": {"bad": {"url": "http://remote.example.com/mcp"}}}',
+        encoding="utf-8",
+    )
+
+    assert main(["scan", str(cfg), "--no-user", "--fail-on", "high"]) == 1
+    assert "MA004" in capsys.readouterr().out
+
+    assert main(["scan", str(cfg), "--no-user", "--quiet", "--fail-on", "high"]) == 1
+    out = capsys.readouterr().out
+    assert "Configs: 1" in out
+    assert "Servers: 1" in out
+    assert "CRITICAL:" in out
+    assert "MA004" not in out
+
+
+def test_quiet_flag_is_available_on_scan_and_probe() -> None:
+    parser = build_parser()
+    assert parser.parse_args(["scan", "--quiet"]).quiet is True
+    assert parser.parse_args(["probe", "-q"]).quiet is True

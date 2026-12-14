@@ -128,6 +128,12 @@ def _add_common_audit_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable ANSI color output.",
     )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="With --format table, print only the summary header and severity counts.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -200,6 +206,7 @@ def _render_report(
     *,
     color: bool,
     context_window: int,
+    quiet: bool = False,
 ) -> str:
     if fmt == "json":
         return format_json(report)
@@ -207,7 +214,7 @@ def _render_report(
         return format_markdown(report, context_window=context_window)
     if fmt == "sarif":
         return format_sarif(report)
-    return format_table(report, color=color, context_window=context_window)
+    return format_table(report, color=color, context_window=context_window, quiet=quiet)
 
 
 def _sort_probes(probes: list[ProbeResult], sort_by: str | None) -> list[ProbeResult]:
@@ -284,6 +291,7 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         args.format,
         color=color,
         context_window=policy.context_window,
+        quiet=args.quiet,
     )
 
     if args.output:

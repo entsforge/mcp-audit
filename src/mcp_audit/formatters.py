@@ -64,6 +64,7 @@ def format_table(
     *,
     color: bool = True,
     context_window: int = 128_000,
+    quiet: bool = False,
 ) -> str:
     """Render a human-friendly terminal report."""
     lines: list[str] = []
@@ -94,6 +95,10 @@ def format_table(
         f"INFO: {counts['info']}"
     )
     lines.append(_style(sev_bar, _ANSI_DIM, color))
+
+    if quiet:
+        return "\n".join(lines)
+
     lines.append("")
 
     if not report.configs:
