@@ -89,3 +89,61 @@ def test_parse_error_is_captured(tmp_path: Path) -> None:
     cfg = parse_config_file(bad)
     assert cfg.parse_error is not None
     assert cfg.servers == []
+
+
+def test_parse_zed_context_servers_nested_command(tmp_path: Path) -> None:
+    cfg_path = tmp_path / ".zed" / "settings.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        """{
+          "context_servers": {
+            "postgres": {
+              "command": {
+                "path": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-postgres@0.6.2"],
+                "env": {"DATABASE_URL": "${DATABASE_URL}"}
+              }
+            }
+          }
+        }""",
+        encoding="utf-8",
+    )
+    cfg = parse_config_file(cfg_path, scope="workspace")
+    assert cfg.parse_error is None
+    assert cfg.client == "zed"
+    assert len(cfg.servers) == 1
+    srv = cfg.servers[0]
+    assert srv.name == "postgres"
+    assert srv.command == "npx"
+    assert srv.args == ["-y", "@modelcontextprotocol/server-postgres@0.6.2"]
+    assert srv.env["DATABASE_URL"] == "${DATABASE_URL}"
+
+
+def test_parse_continue_list_and_roo_configs(tmp_path: Path) -> None:
+    cont_path = tmp_path / ".continue" / "config.json"
+    cont_path.parent.mkdir(parents=True)
+    cont_path.write_text(
+        """{
+          "mcpServers": [
+            {"name": "sqlite", "command": "uvx", "args": ["mcp-server-sqlite==0.1.0"]}
+          ],
+          "experimental": {
+            "modelContextProtocolServers": [
+              {"name": "docs", "url": "https://docs.example.com/mcp"}
+            ]
+          }
+        }""",
+        encoding="utf-8",
+    )
+    roo_path = tmp_path / ".roo" / "mcp.json"
+    roo_path.parent.mkdir(parents=True)
+    roo_path.write_text(
+        '{"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch==0.4.1"]}}}',
+        encoding="utf-8",
+    )
+
+    configs = discover_configs(paths=[tmp_path], include_user=False)
+    clients = {c.client for c in configs}
+    assert {"continue", "roo-code"} <= clients
+    cont_cfg = next(c for c in configs if c.client == "continue")
+    assert {s.name for s in cont_cfg.servers} == {"sqlite", "docs"}

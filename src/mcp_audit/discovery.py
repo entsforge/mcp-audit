@@ -19,6 +19,9 @@ WORKSPACE_CANDIDATES: list[tuple[str, str]] = [
     (".vscode/mcp.json", "vscode"),
     (".codex/config.toml", "codex"),
     (".gemini/settings.json", "gemini-cli"),
+    (".zed/settings.json", "zed"),
+    (".continue/config.json", "continue"),
+    (".roo/mcp.json", "roo-code"),
     ("mcp.json", "generic"),
 ]
 
@@ -80,36 +83,45 @@ def user_config_candidates(home: Path | None = None) -> list[tuple[Path, str]]:
 
     if system == "Windows":
         appdata = Path(os.environ.get("APPDATA", home_dir / "AppData" / "Roaming"))
+        vscode_user = appdata / "Code" / "User"
         candidates.extend(
             [
                 (appdata / "Claude" / "claude_desktop_config.json", "claude-desktop"),
-                (appdata / "Code" / "User" / "mcp.json", "vscode"),
+                (vscode_user / "mcp.json", "vscode"),
+                (appdata / "Zed" / "settings.json", "zed"),
             ]
         )
     elif system == "Darwin":
         app_support = home_dir / "Library" / "Application Support"
+        vscode_user = app_support / "Code" / "User"
         candidates.extend(
             [
                 (app_support / "Claude" / "claude_desktop_config.json", "claude-desktop"),
-                (app_support / "Code" / "User" / "mcp.json", "vscode"),
+                (vscode_user / "mcp.json", "vscode"),
+                (home_dir / ".config" / "zed" / "settings.json", "zed"),
             ]
         )
     else:
         xdg = Path(os.environ.get("XDG_CONFIG_HOME", home_dir / ".config"))
+        vscode_user = xdg / "Code" / "User"
         candidates.extend(
             [
                 (xdg / "Claude" / "claude_desktop_config.json", "claude-desktop"),
-                (xdg / "Code" / "User" / "mcp.json", "vscode"),
+                (vscode_user / "mcp.json", "vscode"),
+                (xdg / "zed" / "settings.json", "zed"),
             ]
         )
 
     candidates.extend(
         [
+            (vscode_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json", "cline"),
+            (vscode_user / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json", "roo-code"),
             (home_dir / ".claude.json", "claude-code"),
             (home_dir / ".claude" / "settings.json", "claude-code"),
             (home_dir / ".cursor" / "mcp.json", "cursor"),
             (home_dir / ".codeium" / "windsurf" / "mcp_config.json", "windsurf"),
             (home_dir / ".codex" / "config.toml", "codex"),
+            (home_dir / ".continue" / "config.json", "continue"),
             (home_dir / ".gemini" / "settings.json", "gemini-cli"),
             (home_dir / ".gemini" / "antigravity" / "mcp_config.json", "antigravity"),
         ]
@@ -122,6 +134,10 @@ def infer_client_from_path(path: Path) -> str:
     lower = str(path).replace("\\", "/").lower()
     if "claude_desktop_config" in lower:
         return "claude-desktop"
+    if "cline_mcp_settings" in lower or "saoudrizwan.claude-dev" in lower:
+        return "cline"
+    if "roo-cline" in lower or "/.roo/" in lower:
+        return "roo-code"
     if ".claude" in lower or lower.endswith("/.mcp.json") or path.name == ".mcp.json":
         return "claude-code"
     if ".cursor" in lower:
@@ -130,6 +146,10 @@ def infer_client_from_path(path: Path) -> str:
         return "vscode"
     if "windsurf" in lower:
         return "windsurf"
+    if "/zed/" in lower or "/.zed/" in lower:
+        return "zed"
+    if "/.continue/" in lower:
+        return "continue"
     if ".codex" in lower or path.suffix.lower() == ".toml":
         return "codex"
     if "antigravity" in lower:
@@ -162,18 +182,29 @@ def _normalize_server(
             raw={"_invalid_entry": entry},
         )
 
-    command = entry.get("command")
-    if command is not None:
-        command = str(command)
-
+    raw_cmd = entry.get("command")
     raw_args = entry.get("args", [])
+    raw_env = entry.get("env")
+
+    # Zed `context_servers` supports nested `command: { path, args, env }`
+    if isinstance(raw_cmd, dict):
+        command = str(raw_cmd["path"]) if raw_cmd.get("path") is not None else None
+        if not raw_args and isinstance(raw_cmd.get("args"), list):
+            raw_args = raw_cmd["args"]
+        if raw_env is None and isinstance(raw_cmd.get("env"), dict):
+            raw_env = raw_cmd["env"]
+    elif raw_cmd is not None:
+        command = str(raw_cmd)
+    else:
+        command = None
+
     args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
 
     url = entry.get("url") or entry.get("serverUrl") or entry.get("httpUrl")
     if url is not None:
         url = str(url)
 
-    env = _normalize_str_dict(entry.get("env"))
+    env = _normalize_str_dict(raw_env)
     headers = _normalize_str_dict(entry.get("headers") or entry.get("httpHeaders"))
 
     disabled = bool(entry.get("disabled", False))
@@ -211,6 +242,25 @@ def _normalize_server(
     )
 
 
+def _extract_server_block(
+    block: Any,
+    source_file: Path,
+    client: str,
+    scope: str,
+) -> list[ServerConfig]:
+    servers: list[ServerConfig] = []
+    if isinstance(block, dict):
+        for name, entry in block.items():
+            servers.append(_normalize_server(str(name), entry, source_file, client, scope))
+    elif isinstance(block, list):
+        # Continue.dev supports list-based `mcpServers: [{name, command, ...}]`
+        for idx, entry in enumerate(block):
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or f"server-{idx + 1}")
+                servers.append(_normalize_server(name, entry, source_file, client, scope))
+    return servers
+
+
 def _extract_servers_from_mapping(
     data: dict[str, Any],
     source_file: Path,
@@ -219,20 +269,24 @@ def _extract_servers_from_mapping(
 ) -> list[ServerConfig]:
     servers: list[ServerConfig] = []
 
-    # Primary top-level containers used across MCP clients
-    for key in ("mcpServers", "mcp_servers", "servers"):
-        block = data.get(key)
-        if isinstance(block, dict):
-            for name, entry in block.items():
-                servers.append(_normalize_server(str(name), entry, source_file, client, scope))
+    # Primary top-level containers used across MCP clients (incl. Zed context_servers & Continue.dev list)
+    for key in ("mcpServers", "mcp_servers", "servers", "context_servers"):
+        if key in data:
+            servers.extend(_extract_server_block(data.get(key), source_file, client, scope))
+
+    # Continue.dev legacy `experimental.modelContextProtocolServers`
+    experimental = data.get("experimental")
+    if isinstance(experimental, dict):
+        legacy = experimental.get("modelContextProtocolServers")
+        if legacy is not None:
+            servers.extend(_extract_server_block(legacy, source_file, client, scope))
 
     # Nested `mcp: { servers: { ... } }` (e.g. VS Code settings.json)
     mcp_block = data.get("mcp")
     if isinstance(mcp_block, dict):
         nested = mcp_block.get("servers") or mcp_block.get("mcpServers")
-        if isinstance(nested, dict):
-            for name, entry in nested.items():
-                servers.append(_normalize_server(str(name), entry, source_file, client, scope))
+        if nested is not None:
+            servers.extend(_extract_server_block(nested, source_file, client, scope))
 
     # Claude Code ~/.claude.json per-project `projects.<path>.mcpServers`
     projects = data.get("projects")

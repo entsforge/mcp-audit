@@ -43,20 +43,23 @@ mcp-audit scan
 # 2. 특정 설정 파일만 스캔 (CI / pre-commit에 추천)
 mcp-audit scan .mcp.json --no-user --fail-on high
 
-# 3. 실제 MCP 서버를 띄워 응답 속도·토큰 낭비·툴 포이즈닝까지 라이브 진단
-mcp-audit probe examples/sample.mcp.json --no-user
+# 3. 실제 MCP 서버를 띄워 토큰 소모순으로 정렬하고 베이스라인 스냅샷 저장
+mcp-audit probe examples/sample.mcp.json --no-user --sort tokens --save-baseline .mcp-audit-baseline.json
 
-# 4. 특정 서버만 골라서 라이브 진단
+# 4. 저장된 베이스라인과 비교해 툴 설명/스키마 몰래 변조(러그풀) 탐지
+mcp-audit probe examples/sample.mcp.json --no-user --baseline .mcp-audit-baseline.json
+
+# 5. 특정 서버만 골라서 라이브 진단
 mcp-audit probe examples/sample.mcp.json --no-user --server demo-clean --server demo-poisoned
 
-# 5. GitHub Code Scanning용 SARIF 2.1.0 파일 출력
+# 6. GitHub Code Scanning용 SARIF 2.1.0 파일 출력
 mcp-audit scan .mcp.json --no-user --format sarif --output mcp-audit.sarif
 
-# 6. 내 PC에서 발견된 MCP 설정 목록 / 내장 규칙 전체 보기
+# 7. 내 PC에서 발견된 MCP 설정 목록 / 내장 규칙 전체 보기
 mcp-audit discover
 mcp-audit rules
 
-# 7. 프로젝트용 정책 설정 파일(.mcp-audit.toml) 자동 생성
+# 8. 프로젝트용 정책 설정 파일(.mcp-audit.toml) 자동 생성
 mcp-audit init
 ```
 
@@ -103,6 +106,9 @@ Findings
 | OpenAI Codex CLI | `.codex/config.toml` | `~/.codex/config.toml` | TOML |
 | Windsurf | — | `~/.codeium/windsurf/mcp_config.json` | JSON |
 | Gemini CLI / Antigravity | `.gemini/settings.json` | `~/.gemini/settings.json`, `~/.gemini/antigravity/mcp_config.json` | JSON |
+| Zed | `.zed/settings.json` | `~/.config/zed/settings.json` (`%APPDATA%\Zed\settings.json`) | JSON / JSONC (`context_servers`) |
+| Continue.dev | `.continue/config.json` | `~/.continue/config.json` | JSON (리스트·딕셔너리) |
+| Cline / Roo Code | `.roo/mcp.json` | VS Code `globalStorage` (`cline_mcp_settings.json` / `mcp_settings.json`) | JSON |
 
 ---
 
@@ -122,6 +128,7 @@ Findings
 | `MA008` | MEDIUM | Git에 실수로 커밋될 위험이 있는 워크스페이스 설정 파일 내 인라인 인증 정보 경고 |
 | `MA009` | LOW | JSON/TOML 문법 오류 또는 `command`와 `url`이 모두 비어 있는 잘못된 서버 항목 탐지 |
 | `MA010` | LOW | 설정에 `${VAR}` 형태로 참조된 환경변수가 현재 셸에 설정되어 있지 않음 알림 |
+| `MA011` | HIGH | Docker/Podman 위험 플래그(`--privileged`, `--network=host`, `--pid=host`, `docker.sock`, 호스트 루트 마운트) 탐지 |
 
 ### 라이브 프로브 규칙 (`probe` 또는 `scan --probe`)
 
@@ -132,6 +139,7 @@ Findings
 | `MA103` | MEDIUM | 단일 서버가 권장 한도(기본 25개)를 초과하는 과도한 툴 개수 노출 |
 | `MA104` | MEDIUM | MCP `initialize` + `tools/list` 핸드셰이크 지연 시간이 예산(기본 3000ms) 초과 |
 | `MA105` | HIGH | 서버 실행 실패, 타임아웃, 또는 잘못된 JSON-RPC 응답 |
+| `MA106` | HIGH / MEDIUM / LOW | `--baseline` 스냅샷 대비 툴 추가 또는 설명·스키마 변조(러그풀 의심) 탐지 |
 
 ---
 

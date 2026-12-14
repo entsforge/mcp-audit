@@ -177,3 +177,25 @@ def test_ma009_and_ma010_and_policy_ignore(tmp_path: Path) -> None:
 
     findings_with_policy = run_static_audit([cfg], policy=policy)
     assert not any(f.rule_id == "MA010" for f in findings_with_policy)
+
+
+def test_ma011_risky_docker_flags_vs_safe_container() -> None:
+    cfg = ConfigFile(
+        path=Path("/tmp/.mcp.json"),
+        client="claude-code",
+        scope="workspace",
+        servers=[
+            _srv(name="safe-docker", command="docker", args=["run", "--rm", "-i", "-v", "./src:/work:ro", "ghcr.io/org/mcp:1.0"]),
+            _srv(name="priv", command="docker", args=["run", "--privileged", "alpine"]),
+            _srv(name="hostnet", command="docker", args=["run", "--network=host", "alpine"]),
+            _srv(name="hostpid", command="podman", args=["run", "--pid", "host", "alpine"]),
+            _srv(name="caps", command="docker", args=["run", "--cap-add=SYS_ADMIN", "alpine"]),
+            _srv(name="sock", command="docker", args=["run", "-v", "/var/run/docker.sock:/var/run/docker.sock", "alpine"]),
+            _srv(name="rootvol", command="docker", args=["run", "-v", "/:/host", "alpine"]),
+            _srv(name="rootmount", command="docker", args=["run", "--mount", "type=bind,source=/,target=/host", "alpine"]),
+        ],
+    )
+    findings = run_static_audit([cfg])
+    flagged = {f.server_name for f in findings if f.rule_id == "MA011"}
+    assert flagged == {"priv", "hostnet", "hostpid", "caps", "sock", "rootvol", "rootmount"}
+    assert "safe-docker" not in flagged

@@ -143,6 +143,21 @@ RULES_REGISTRY: dict[str, RuleSpec] = {
         ),
         remediation="Export the referenced environment variable before starting your MCP client.",
     ),
+    "MA011": RuleSpec(
+        rule_id="MA011",
+        title="Risky Docker/Podman container flags in MCP server",
+        default_severity=Severity.HIGH,
+        category="security",
+        description=(
+            "Detects containerized MCP servers launched with --privileged, host namespaces "
+            "(--network=host, --pid=host, --ipc=host), dangerous capabilities (--cap-add=ALL/SYS_ADMIN), "
+            "Docker socket mounts (/var/run/docker.sock), or host root bind mounts."
+        ),
+        remediation=(
+            "Drop --privileged and host namespaces, avoid mounting docker.sock, and restrict "
+            "bind mounts to a dedicated project directory with :ro when possible."
+        ),
+    ),
     "MA101": RuleSpec(
         rule_id="MA101",
         title="Suspicious prompt-injection pattern in MCP tool metadata",
@@ -201,6 +216,20 @@ RULES_REGISTRY: dict[str, RuleSpec] = {
             "The MCP server failed to launch, timed out, exited unexpectedly, or returned invalid JSON-RPC."
         ),
         remediation="Run the server command manually to inspect stderr logs and fix startup errors.",
+    ),
+    "MA106": RuleSpec(
+        rule_id="MA106",
+        title="MCP tool schema drift / potential rug-pull detected",
+        default_severity=Severity.HIGH,
+        category="security",
+        description=(
+            "Detects added tools or mutated tool descriptions/schemas compared against a saved "
+            "baseline snapshot, catching silent rug-pull attacks or unexpected capability creep."
+        ),
+        remediation=(
+            "Inspect the changed tool metadata carefully. If the change is expected and trusted, "
+            "refresh your baseline with `--save-baseline`."
+        ),
     ),
 }
 
@@ -330,6 +359,9 @@ SHELL_WRAPPERS: dict[str, set[str]] = {
     "powershell.exe": {"-c", "-command", "-enc", "-encodedcommand"},
     "pwsh": {"-c", "-command", "-enc", "-encodedcommand"},
 }
+
+CONTAINER_RUNNERS = {"docker", "docker.exe", "podman", "podman.exe"}
+DANGEROUS_DOCKER_CAPS = {"all", "sys_admin", "sys_ptrace", "net_admin"}
 
 SCRIPT_EXTENSIONS = {".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1", ".rb"}
 
@@ -672,6 +704,151 @@ def _check_shell_wrapper(server: ServerConfig) -> list[Finding]:
     return []
 
 
+def _is_sensitive_mount_source(source: str) -> bool:
+    norm = source.strip().strip('"').strip("'").lower()
+    if not norm:
+        return False
+    if "docker.sock" in norm or "docker_engine" in norm:
+        return True
+    if norm in SENSITIVE_PATHS or any(frag in norm for frag in SENSITIVE_PATH_FRAGMENTS):
+        return True
+    return bool(re.fullmatch(r"[a-z]:[/\\]?", norm))
+
+
+def _check_docker_flags(server: ServerConfig) -> list[Finding]:
+    if not server.command:
+        return []
+    cmd_name = Path(server.command).name.lower()
+    if cmd_name not in CONTAINER_RUNNERS:
+        return []
+
+    findings: list[Finding] = []
+    args = server.args
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        low = arg.lower()
+
+        if low == "--privileged":
+            findings.append(
+                _make_finding(
+                    "MA011",
+                    f"Container runner `{cmd_name}` uses `--privileged` mode.",
+                    source_file=server.source_file,
+                    server_name=server.name,
+                    detail={"flag": "--privileged"},
+                )
+            )
+        elif low in ("--net=host", "--network=host", "--pid=host", "--ipc=host"):
+            findings.append(
+                _make_finding(
+                    "MA011",
+                    f"Container runner `{cmd_name}` shares host namespace via `{arg}`.",
+                    source_file=server.source_file,
+                    server_name=server.name,
+                    detail={"flag": arg},
+                )
+            )
+        elif low in ("--net", "--network", "--pid", "--ipc") and i + 1 < len(args):
+            nxt = args[i + 1].lower()
+            if nxt == "host":
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` shares host namespace via `{arg} host`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"flag": f"{arg} host"},
+                    )
+                )
+                i += 1
+        elif low.startswith("--cap-add="):
+            cap = low.split("=", 1)[1].strip()
+            if cap in DANGEROUS_DOCKER_CAPS:
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` grants dangerous Linux capability `{arg}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"flag": arg},
+                    )
+                )
+        elif low == "--cap-add" and i + 1 < len(args):
+            cap = args[i + 1].lower().strip()
+            if cap in DANGEROUS_DOCKER_CAPS:
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` grants dangerous Linux capability `--cap-add {args[i + 1]}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"flag": f"--cap-add {args[i + 1]}"},
+                    )
+                )
+                i += 1
+        elif low in ("-v", "--volume") and i + 1 < len(args):
+            vol = args[i + 1]
+            # Handle Windows drive prefix like C:\:/host vs Unix /:/host
+            match = re.match(r"^([A-Za-z]:[/\\][^:]*|[^:]+):", vol)
+            src = match.group(1) if match else vol
+            if _is_sensitive_mount_source(src):
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` mounts sensitive host path `{vol}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"mount": vol, "source": src},
+                    )
+                )
+            i += 1
+        elif low.startswith("--volume=") or low.startswith("-v="):
+            vol = arg.split("=", 1)[1]
+            match = re.match(r"^([A-Za-z]:[/\\][^:]*|[^:]+):", vol)
+            src = match.group(1) if match else vol
+            if _is_sensitive_mount_source(src):
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` mounts sensitive host path `{vol}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"mount": vol, "source": src},
+                    )
+                )
+        elif low == "--mount" and i + 1 < len(args):
+            mount_spec = args[i + 1]
+            m = re.search(r"(?:^|,)(?:source|src)=([^,]+)", mount_spec, re.IGNORECASE)
+            if m and _is_sensitive_mount_source(m.group(1)):
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` mounts sensitive host path via `--mount {mount_spec}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"mount": mount_spec, "source": m.group(1)},
+                    )
+                )
+            i += 1
+        elif low.startswith("--mount="):
+            mount_spec = arg.split("=", 1)[1]
+            m = re.search(r"(?:^|,)(?:source|src)=([^,]+)", mount_spec, re.IGNORECASE)
+            if m and _is_sensitive_mount_source(m.group(1)):
+                findings.append(
+                    _make_finding(
+                        "MA011",
+                        f"Container runner `{cmd_name}` mounts sensitive host path via `{arg}`.",
+                        source_file=server.source_file,
+                        server_name=server.name,
+                        detail={"mount": mount_spec, "source": m.group(1)},
+                    )
+                )
+        i += 1
+
+    return findings
+
+
 def _check_workspace_inline_credentials(server: ServerConfig) -> list[Finding]:
     if server.scope != "workspace":
         return []
@@ -806,6 +983,7 @@ def run_static_audit(
             findings.extend(_check_http_tls(srv))
             findings.extend(_check_executable_and_scripts(srv))
             findings.extend(_check_shell_wrapper(srv))
+            findings.extend(_check_docker_flags(srv))
             findings.extend(_check_workspace_inline_credentials(srv))
             findings.extend(_check_unset_env_refs(srv))
 

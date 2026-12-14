@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from mcp_audit import __version__
+from mcp_audit.baseline import compare_baseline, load_baseline, save_baseline
 from mcp_audit.discovery import discover_configs
 from mcp_audit.formatters import (
     format_discovery,
@@ -17,7 +18,7 @@ from mcp_audit.formatters import (
     format_table,
     supports_color,
 )
-from mcp_audit.models import AuditReport, Severity
+from mcp_audit.models import AuditReport, ProbeResult, Severity
 from mcp_audit.probe import probe_server
 from mcp_audit.rules import AuditPolicy, evaluate_probe_results, run_static_audit
 
@@ -101,6 +102,26 @@ def _add_common_audit_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="Context window size used for percentage calculations (default: 128000).",
+    )
+    parser.add_argument(
+        "--sort",
+        choices=("name", "tokens", "latency", "tools"),
+        default=None,
+        help="Sort live probe results by server name, estimated tokens, latency, or tool count.",
+    )
+    parser.add_argument(
+        "--save-baseline",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Save live tool-schema hashes to a baseline JSON snapshot (implies --probe).",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Compare live tool schemas against a saved baseline JSON to detect rug-pulls (implies --probe).",
     )
     parser.add_argument(
         "--no-color",
@@ -189,7 +210,31 @@ def _render_report(
     return format_table(report, color=color, context_window=context_window)
 
 
+def _sort_probes(probes: list[ProbeResult], sort_by: str | None) -> list[ProbeResult]:
+    if not sort_by:
+        return probes
+    if sort_by == "name":
+        return sorted(probes, key=lambda p: p.server_name.lower())
+    if sort_by == "tokens":
+        return sorted(probes, key=lambda p: (not p.ok, -p.total_schema_tokens, p.server_name.lower()))
+    if sort_by == "latency":
+        return sorted(probes, key=lambda p: (not p.ok, -p.latency_ms, p.server_name.lower()))
+    if sort_by == "tools":
+        return sorted(probes, key=lambda p: (not p.ok, -len(p.tools), p.server_name.lower()))
+    return probes
+
+
 def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
+    effective_probe = run_probe or bool(args.save_baseline) or bool(args.baseline)
+
+    baseline_data = None
+    if args.baseline:
+        try:
+            baseline_data = load_baseline(args.baseline)
+        except Exception as exc:
+            print(f"Error loading baseline `{args.baseline}`: {exc}", file=sys.stderr)
+            return 2
+
     configs = discover_configs(
         paths=args.paths or None,
         include_user=not args.no_user,
@@ -210,9 +255,9 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         policy.context_window = args.context_window
 
     findings = run_static_audit(configs, policy=policy)
-    probes = []
+    probes: list[ProbeResult] = []
 
-    if run_probe:
+    if effective_probe:
         for cfg in configs:
             if cfg.parse_error:
                 continue
@@ -220,7 +265,16 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
                 if srv.disabled or srv.name in policy.ignore_servers:
                     continue
                 probes.append(probe_server(srv, timeout=args.timeout))
+
+        probes = _sort_probes(probes, args.sort)
         findings.extend(evaluate_probe_results(probes, policy=policy))
+
+        if baseline_data is not None and "MA106" not in policy.ignore_rules:
+            findings.extend(compare_baseline(probes, baseline_data))
+
+        if args.save_baseline is not None:
+            save_baseline(probes, args.save_baseline)
+
         findings.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.server_name or ""))
 
     report = AuditReport(configs=configs, findings=findings, probes=probes)

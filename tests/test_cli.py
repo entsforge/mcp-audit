@@ -120,3 +120,96 @@ def test_cli_init_creates_policy_file(tmp_path: Path) -> None:
     # Refuses overwrite without --force
     assert main(["init", "--path", str(target)]) == 1
     assert main(["init", "--path", str(target), "--force"]) == 0
+
+
+def test_cli_probe_sort_and_baseline_workflow(tmp_path: Path, capsys) -> None:
+    cfg = tmp_path / ".mcp.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha-clean": {
+                        "command": sys.executable,
+                        "args": [str(MOCK_SERVER), "clean"],
+                    },
+                    "zeta-bloated": {
+                        "command": sys.executable,
+                        "args": [str(MOCK_SERVER), "bloated"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    baseline_file = tmp_path / "baseline.json"
+
+    # Sort by tokens descending & save baseline
+    code = main(
+        [
+            "probe",
+            str(cfg),
+            "--no-user",
+            "--sort",
+            "tokens",
+            "--save-baseline",
+            str(baseline_file),
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ]
+    )
+    assert code == 0
+    assert baseline_file.is_file()
+    data = json.loads(capsys.readouterr().out)
+    assert data["probes"][0]["server_name"] == "zeta-bloated"
+    assert data["probes"][1]["server_name"] == "alpha-clean"
+
+    # Verify clean baseline check produces 0 MA106 findings
+    code2 = main(
+        [
+            "probe",
+            str(cfg),
+            "--no-user",
+            "--baseline",
+            str(baseline_file),
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ]
+    )
+    assert code2 == 0
+    data2 = json.loads(capsys.readouterr().out)
+    assert not any(f["rule_id"] == "MA106" for f in data2["findings"])
+
+    # Mutate alpha-clean -> poisoned (simulating rug-pull!) and verify MA106 triggers exit code 1
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha-clean": {
+                        "command": sys.executable,
+                        "args": [str(MOCK_SERVER), "poisoned"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    code3 = main(
+        [
+            "probe",
+            str(cfg),
+            "--no-user",
+            "--baseline",
+            str(baseline_file),
+            "--format",
+            "json",
+            "--fail-on",
+            "high",
+        ]
+    )
+    assert code3 == 1
+    data3 = json.loads(capsys.readouterr().out)
+    assert any(f["rule_id"] == "MA106" for f in data3["findings"])

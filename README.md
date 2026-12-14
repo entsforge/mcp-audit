@@ -43,13 +43,16 @@ mcp-audit scan
 # 2. Audit a specific config file (great for CI / pre-commit)
 mcp-audit scan .mcp.json --no-user --fail-on high
 
-# 3. Live-probe servers for latency, tool-schema token bloat, and tool poisoning
-mcp-audit probe examples/sample.mcp.json --no-user
+# 3. Live-probe servers, sorted by token usage, and save a rug-pull baseline snapshot
+mcp-audit probe examples/sample.mcp.json --no-user --sort tokens --save-baseline .mcp-audit-baseline.json
 
-# 4. Export SARIF 2.1.0 for GitHub Code Scanning
+# 4. Detect silent tool mutations / rug-pulls against a saved baseline
+mcp-audit probe examples/sample.mcp.json --no-user --baseline .mcp-audit-baseline.json
+
+# 5. Export SARIF 2.1.0 for GitHub Code Scanning
 mcp-audit scan .mcp.json --no-user --format sarif --output mcp-audit.sarif
 
-# 5. List all discovered MCP configs or built-in rules
+# 6. List all discovered MCP configs or built-in rules
 mcp-audit discover
 mcp-audit rules
 ```
@@ -97,6 +100,9 @@ Findings
 | OpenAI Codex CLI | `.codex/config.toml` | `~/.codex/config.toml` | TOML |
 | Windsurf | — | `~/.codeium/windsurf/mcp_config.json` | JSON |
 | Gemini CLI / Antigravity | `.gemini/settings.json` | `~/.gemini/settings.json`, `~/.gemini/antigravity/mcp_config.json` | JSON |
+| Zed | `.zed/settings.json` | `~/.config/zed/settings.json` (`%APPDATA%\Zed\settings.json`) | JSON / JSONC (`context_servers`) |
+| Continue.dev | `.continue/config.json` | `~/.continue/config.json` | JSON (list & dict) |
+| Cline / Roo Code | `.roo/mcp.json` | VS Code `globalStorage` (`cline_mcp_settings.json` / `mcp_settings.json`) | JSON |
 
 ---
 
@@ -116,6 +122,7 @@ Findings
 | `MA008` | MEDIUM | Workspace-scoped config containing inline credentials at risk of being committed |
 | `MA009` | LOW | Malformed config file or server missing both `command` and `url` |
 | `MA010` | LOW | `${VAR}` reference in `env` or `headers` is unset in the current environment |
+| `MA011` | HIGH | Risky Docker/Podman container flags (`--privileged`, `--network=host`, `--pid=host`, `docker.sock`, host root mounts) |
 
 ### Live Probe Rules (`probe` or `scan --probe`)
 
@@ -126,6 +133,7 @@ Findings
 | `MA103` | MEDIUM | Single server exposes excessive tool count (default limit: 25) |
 | `MA104` | MEDIUM | MCP `initialize` + `tools/list` handshake exceeds latency budget (default: 3000ms) |
 | `MA105` | HIGH | Live server probe failed, timed out, or returned invalid JSON-RPC |
+| `MA106` | HIGH / MEDIUM / LOW | Tool schema drift / potential rug-pull detected compared to `--baseline` snapshot |
 
 ---
 
