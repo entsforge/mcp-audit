@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import difflib
 import json
+import os
 import re
-import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,14 +52,15 @@ class FilePatch:
     skipped_reason: str | None = None
 
     def unified_diff(self) -> str:
-        """Return a secret-safe unified diff (raw secrets are redacted in diff preview)."""
+        """Return a secret-safe unified diff (raw secrets are redacted in body AND path headers)."""
         if not self.changes or self.skipped_reason:
             return ""
+        safe_path = redact_text(str(self.path)).replace("\r", "\\r").replace("\n", "\\n")
         diff_lines = difflib.unified_diff(
             redact_text(self.redacted_before).splitlines(),
             redact_text(self.after_text).splitlines(),
-            fromfile=f"a/{self.path}",
-            tofile=f"b/{self.path}",
+            fromfile=f"a/{safe_path}",
+            tofile=f"b/{safe_path}",
             lineterm="",
         )
         return "\n".join(diff_lines)
@@ -77,44 +80,77 @@ def _to_env_var_name(*parts: str) -> str:
     return name
 
 
-def _iter_mutable_server_entries(data: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
-    """Return `(container_kind, server_name, entry_dict)` references inside parsed JSON."""
-    found: list[tuple[str, str, dict[str, Any]]] = []
+def iter_config_server_entries(
+    data: dict[str, Any],
+) -> list[tuple[str, str, str, str, dict[str, Any]]]:
+    """Return `(container_kind, container_id, raw_server_key, display_name, entry_dict)` tuples."""
+    found: list[tuple[str, str, str, str, dict[str, Any]]] = []
 
-    def _collect(container_kind: str, block: Any, suffix: str = "") -> None:
+    def _collect(container_kind: str, container_id: str, block: Any, suffix: str = "") -> None:
         if isinstance(block, dict):
             for name, entry in block.items():
                 if isinstance(entry, dict):
-                    label = f"{name}{suffix}"
-                    found.append((container_kind, label, entry))
+                    key = str(name)
+                    found.append((container_kind, container_id, key, f"{key}{suffix}", entry))
         elif isinstance(block, list):
             for idx, entry in enumerate(block):
                 if isinstance(entry, dict):
-                    name = str(entry.get("name") or f"server-{idx + 1}")
-                    found.append((container_kind, f"{name}{suffix}", entry))
+                    key = str(entry.get("name") or f"server-{idx + 1}")
+                    found.append((container_kind, f"{container_id}[{idx}]", key, f"{key}{suffix}", entry))
 
     for key in _TOP_LEVEL_CONTAINERS:
         if key in data:
-            _collect(key, data[key])
+            _collect(key, key, data[key])
 
     experimental = data.get("experimental")
     if isinstance(experimental, dict) and "modelContextProtocolServers" in experimental:
-        _collect("mcpServers", experimental["modelContextProtocolServers"])
+        _collect("mcpServers", "experimental.modelContextProtocolServers", experimental["modelContextProtocolServers"])
 
     mcp_block = data.get("mcp")
     if isinstance(mcp_block, dict):
-        if "servers" in mcp_block:
-            _collect("servers", mcp_block["servers"])
+        if mcp_block.get("servers"):
+            _collect("servers", "mcp.servers", mcp_block["servers"])
         elif "mcpServers" in mcp_block:
-            _collect("mcpServers", mcp_block["mcpServers"])
+            _collect("mcpServers", "mcp.mcpServers", mcp_block["mcpServers"])
 
     projects = data.get("projects")
     if isinstance(projects, dict):
         for proj_path, proj_cfg in projects.items():
             if isinstance(proj_cfg, dict) and "mcpServers" in proj_cfg:
-                _collect("mcpServers", proj_cfg["mcpServers"], suffix=f" ({Path(str(proj_path)).name})")
+                proj_str = str(proj_path)
+                _collect(
+                    "mcpServers",
+                    f"projects[{proj_str}].mcpServers",
+                    proj_cfg["mcpServers"],
+                    suffix=f" ({Path(proj_str).name})",
+                )
 
     return found
+
+
+def _iter_mutable_server_entries(data: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Return `(container_kind, display_name, entry_dict)` references inside parsed JSON."""
+    return [
+        (container_kind, display_name, entry)
+        for container_kind, _cid, _raw_key, display_name, entry in iter_config_server_entries(data)
+    ]
+
+
+def inspect_json_server_entries(
+    path: Path,
+) -> tuple[list[tuple[str, str, str, bool]] | None, str | None]:
+    """Return `([(container_id, raw_key, display_name, disabled), ...], skip_reason)` for a config."""
+    data, _had_comments, skip_reason = _load_json_config(path)
+    if skip_reason is not None or data is None:
+        return None, skip_reason
+    entries: list[tuple[str, str, str, bool]] = []
+    for container_kind, container_id, raw_key, display_name, entry in iter_config_server_entries(data):
+        if container_kind == "context_servers":
+            is_disabled = entry.get("enabled") is False
+        else:
+            is_disabled = bool(entry.get("disabled", False)) or (entry.get("enabled") is False)
+        entries.append((container_id, raw_key, display_name, is_disabled))
+    return entries, None
 
 
 def _load_json_config(path: Path) -> tuple[dict[str, Any] | None, bool, str | None]:
@@ -263,6 +299,140 @@ def plan_secret_fixes(
     return patches
 
 
+def _apply_entry_toggle(
+    container_kind: str,
+    srv_name: str,
+    entry: dict[str, Any],
+    *,
+    disable: bool,
+) -> FixChange | None:
+    if container_kind == "context_servers":
+        cur_enabled = entry.get("enabled", True)
+        target_enabled = not disable
+        if bool(cur_enabled) == target_enabled and "enabled" in entry:
+            return None
+        entry["enabled"] = target_enabled
+        return FixChange(
+            server_name=srv_name,
+            location="toggle",
+            key="enabled",
+            old_display=str(cur_enabled).lower(),
+            new_value=str(target_enabled).lower(),
+        )
+
+    cur_disabled = bool(entry.get("disabled", False)) or (entry.get("enabled") is False)
+    if disable:
+        if cur_disabled and entry.get("disabled") is True:
+            return None
+        entry["disabled"] = True
+        if "enabled" in entry:
+            entry["enabled"] = False
+        return FixChange(
+            server_name=srv_name,
+            location="toggle",
+            key="disabled",
+            old_display="false",
+            new_value="true",
+        )
+
+    if not cur_disabled and "disabled" not in entry:
+        return None
+    entry.pop("disabled", None)
+    if entry.get("enabled") is False:
+        entry["enabled"] = True
+    return FixChange(
+        server_name=srv_name,
+        location="toggle",
+        key="disabled",
+        old_display="true",
+        new_value="false (removed)",
+    )
+
+
+def plan_scoped_server_states(
+    configs: list[ConfigFile],
+    desired_entries: dict[tuple[Path, str, str], bool],
+    *,
+    strict_disable_others: bool = False,
+) -> list[FilePatch]:
+    """Plan per-(resolved_file, container_id, raw_server_key) transitions without name collisions."""
+    if not desired_entries and not strict_disable_others:
+        return []
+
+    patches: list[FilePatch] = []
+    seen_paths: set[Path] = set()
+
+    for cfg in configs:
+        resolved = cfg.path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+
+        file_targets = {
+            (cid, rkey): dis for (p, cid, rkey), dis in desired_entries.items() if p == resolved
+        }
+        if not file_targets and not strict_disable_others:
+            continue
+        if cfg.parse_error:
+            raise ValueError(f"Cannot restore entries from invalid configuration {cfg.path}.")
+
+        data, had_comments, skip_reason = _load_json_config(cfg.path)
+        if skip_reason is not None or data is None:
+            if file_targets or strict_disable_others:
+                patches.append(FilePatch(path=cfg.path, client=cfg.client, skipped_reason=skip_reason))
+            continue
+
+        before_text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        updated_data = copy.deepcopy(data)
+        changes: list[FixChange] = []
+
+        entries = iter_config_server_entries(updated_data)
+        # Legacy list profiles include indices. Rebind by unique name within the same list.
+        list_keys: dict[tuple[str, str], list[str]] = {}
+        for _, cid, key, _, entry in entries:
+            # A synthetic server-N key follows its position and cannot identify a reordered server.
+            if cid.endswith("]") and entry.get("name"):
+                list_keys.setdefault((cid.rsplit("[", 1)[0], key), []).append(cid)
+        current = {(cid, key) for _, cid, key, _, _ in entries}
+        rebound: dict[tuple[str, str], bool] = {}
+        for (cid, key), state in file_targets.items():
+            if cid.endswith("]"):
+                matches = list_keys.get((cid.rsplit("[", 1)[0], key), [])
+                if len(matches) != 1:
+                    raise ValueError(f"Missing or ambiguous list entry {key!r} in {cfg.path} ({cid}).")
+                cid = matches[0]
+            if (cid, key) not in current or (cid, key) in rebound:
+                raise ValueError(f"Missing or ambiguous entry {key!r} in {cfg.path} ({cid}).")
+            rebound[cid, key] = state
+
+        for container_kind, container_id, raw_key, display_name, entry in entries:
+            target_key = (container_id, raw_key)
+            if target_key in rebound:
+                disable = rebound[target_key]
+            elif strict_disable_others:
+                disable = True
+            else:
+                continue
+
+            ch = _apply_entry_toggle(container_kind, display_name, entry, disable=disable)
+            if ch is not None:
+                changes.append(ch)
+
+        if changes:
+            patches.append(
+                FilePatch(
+                    path=cfg.path,
+                    client=cfg.client,
+                    changes=changes,
+                    redacted_before=before_text,
+                    after_text=json.dumps(updated_data, indent=2, ensure_ascii=False) + "\n",
+                    had_comments=had_comments,
+                )
+            )
+
+    return patches
+
+
 def plan_server_states(
     configs: list[ConfigFile],
     desired_disabled: dict[str, bool],
@@ -270,10 +440,12 @@ def plan_server_states(
     """Plan per-server enable/disable transitions across discovered JSON config files.
 
     `desired_disabled` maps server name -> True (disable) or False (enable).
-    Produces at most one FilePatch per config file even when toggling multiple servers.
+    Exact raw server keys (including surrounding whitespace) are matched first, with
+    stripped/display-name fallback for backwards compatibility.
     """
-    normalized = {k.strip(): bool(v) for k, v in desired_disabled.items() if k.strip()}
-    if not normalized:
+    exact_map = {k: bool(v) for k, v in desired_disabled.items() if k != ""}
+    stripped_map = {k.strip(): bool(v) for k, v in desired_disabled.items() if k.strip()}
+    if not exact_map:
         return []
 
     patches: list[FilePatch] = []
@@ -287,7 +459,13 @@ def plan_server_states(
 
         data, had_comments, skip_reason = _load_json_config(cfg.path)
         if skip_reason is not None or data is None:
-            if any(s.name in normalized or s.name.split(" (", 1)[0] in normalized for s in cfg.servers):
+            if any(
+                s.name in exact_map
+                or s.name.strip() in stripped_map
+                or s.name.split(" (", 1)[0] in exact_map
+                or s.name.split(" (", 1)[0].strip() in stripped_map
+                for s in cfg.servers
+            ):
                 patches.append(FilePatch(path=cfg.path, client=cfg.client, skipped_reason=skip_reason))
             continue
 
@@ -295,64 +473,24 @@ def plan_server_states(
         updated_data = copy.deepcopy(data)
         changes: list[FixChange] = []
 
-        for container_kind, srv_name, entry in _iter_mutable_server_entries(updated_data):
-            base_name = srv_name.split(" (", 1)[0]
-            if srv_name in normalized:
-                disable = normalized[srv_name]
-            elif base_name in normalized:
-                disable = normalized[base_name]
+        for container_kind, _cid, raw_key, display_name, entry in iter_config_server_entries(updated_data):
+            base_name = display_name.split(" (", 1)[0]
+            if raw_key in exact_map:
+                disable = exact_map[raw_key]
+            elif display_name in exact_map:
+                disable = exact_map[display_name]
+            elif base_name in exact_map:
+                disable = exact_map[base_name]
+            elif raw_key.strip() in stripped_map:
+                disable = stripped_map[raw_key.strip()]
+            elif base_name.strip() in stripped_map:
+                disable = stripped_map[base_name.strip()]
             else:
                 continue
 
-            if container_kind == "context_servers":
-                # Zed uses `"enabled": false/true`
-                cur_enabled = entry.get("enabled", True)
-                target_enabled = not disable
-                if bool(cur_enabled) == target_enabled and "enabled" in entry:
-                    continue
-                entry["enabled"] = target_enabled
-                changes.append(
-                    FixChange(
-                        server_name=srv_name,
-                        location="toggle",
-                        key="enabled",
-                        old_display=str(cur_enabled).lower(),
-                        new_value=str(target_enabled).lower(),
-                    )
-                )
-            else:
-                # Standard MCP clients use `"disabled": true`
-                cur_disabled = bool(entry.get("disabled", False)) or (entry.get("enabled") is False)
-                if disable:
-                    if cur_disabled and entry.get("disabled") is True:
-                        continue
-                    entry["disabled"] = True
-                    if "enabled" in entry:
-                        entry["enabled"] = False
-                    changes.append(
-                        FixChange(
-                            server_name=srv_name,
-                            location="toggle",
-                            key="disabled",
-                            old_display="false",
-                            new_value="true",
-                        )
-                    )
-                else:
-                    if not cur_disabled and "disabled" not in entry:
-                        continue
-                    entry.pop("disabled", None)
-                    if entry.get("enabled") is False:
-                        entry["enabled"] = True
-                    changes.append(
-                        FixChange(
-                            server_name=srv_name,
-                            location="toggle",
-                            key="disabled",
-                            old_display="true",
-                            new_value="false (removed)",
-                        )
-                    )
+            ch = _apply_entry_toggle(container_kind, display_name, entry, disable=disable)
+            if ch is not None:
+                changes.append(ch)
 
         if changes:
             patches.append(
@@ -376,20 +514,98 @@ def plan_server_toggle(
     disable: bool,
 ) -> list[FilePatch]:
     """Plan enabling or disabling named MCP server(s) across discovered JSON config files."""
-    desired = {s.strip(): disable for s in server_names if s.strip()}
+    desired = {s: disable for s in server_names if s != ""}
     return plan_server_states(configs, desired)
 
 
-def apply_patches(patches: list[FilePatch], *, backup: bool = True) -> list[tuple[Path, Path | None]]:
-    """Write planned FilePatch objects to disk, optionally creating `.bak` backups."""
-    applied: list[tuple[Path, Path | None]] = []
+def _stage_bytes(target: Path, data: bytes, role: str) -> Path:
+    """Write a sibling temporary file and clean it up even when flushing or closing fails."""
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.{role}.", suffix=".tmp")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def commit_files(files: list[tuple[Path, bytes]]) -> None:
+    """Stage every write before replacing any file, including backups and profile stores."""
+    staged: list[tuple[Path, Path, Path | None]] = []
+    cleanup: set[Path] = set()
+    destinations: set[Path] = set()
+    committed = 0
+    try:
+        for target, data in files:
+            resolved = target.resolve()
+            if resolved in destinations or target.is_symlink():
+                raise OSError(f"Conflicting or symbolic link destination: {target}")
+            destinations.add(resolved)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            snapshot = None
+            if target.exists():
+                snapshot = _stage_bytes(target, target.read_bytes(), "rollback")
+                cleanup.add(snapshot)
+            replacement = _stage_bytes(target, data, "new")
+            cleanup.add(replacement)
+            staged.append((target, replacement, snapshot))
+
+        for target, replacement, _ in staged:
+            os.replace(replacement, target)
+            committed += 1
+    except BaseException as exc:
+        failures = []
+        for target, _, snapshot in reversed(staged[:committed]):
+            try:
+                if snapshot is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(snapshot, target)
+            except OSError as error:
+                recovery = ""
+                if snapshot is not None:
+                    cleanup.discard(snapshot)
+                    recovery = f" (recovery snapshot kept at {snapshot})"
+                failures.append(f"{target}{recovery}: {error}")
+        if failures:
+            raise OSError(f"Write failed ({exc}). Rollback failed for: {'; '.join(failures)}") from exc
+        raise
+    finally:
+        for path in cleanup:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+
+def apply_patches(
+    patches: list[FilePatch], *, backup: bool = True, profile_store: tuple[Path, bytes] | None = None
+) -> list[tuple[Path, Path | None]]:
+    """Commit settings, original/latest backups and an optional profile as one recoverable batch."""
+    writes = []
+    backups = []
+    applied = []
     for patch in patches:
         if patch.skipped_reason or not patch.changes:
             continue
-        bak_path: Path | None = None
+        target = patch.path
+        original = target.read_bytes()
+        writes.append((target, patch.after_text.encode("utf-8")))
+        latest = None
         if backup:
-            bak_path = patch.path.with_name(patch.path.name + ".bak")
-            shutil.copy2(patch.path, bak_path)
-        patch.path.write_text(patch.after_text, encoding="utf-8")
-        applied.append((patch.path, bak_path))
+            latest = target.with_name(target.name + ".bak")
+            first = target.with_name(target.name + ".orig.bak")
+            if first.is_dir() or first.is_symlink():
+                raise OSError(f"Invalid original backup path: {first}")
+            if not first.exists():
+                backups.append((first, original))
+            backups.append((latest, original))
+        applied.append((target, latest))
+
+    writes.extend(backups)
+    if profile_store is not None:
+        writes.append(profile_store)
+    commit_files(writes)
     return applied

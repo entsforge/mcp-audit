@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,10 @@ from mcp_audit.capabilities import (
 )
 from mcp_audit.models import AuditReport, ConfigFile, Finding, ProbeResult, ServerConfig, Severity
 from mcp_audit.redaction import (
+    collect_server_known_secrets,
     is_sensitive_key_name,
     redact_args,
+    redact_known_secrets,
     redact_text,
     redact_url,
     redact_value,
@@ -28,18 +31,50 @@ from mcp_audit.rules import RULES_REGISTRY, _is_env_reference
 from mcp_audit.tokens import build_token_profile, context_window_percent, render_share_bar
 
 
-def _safe_finding(finding: Finding) -> Finding:
+def _report_secrets(report: AuditReport) -> list[str]:
+    return [secret for server in report.servers for secret in collect_server_known_secrets(server)]
+
+
+def _scrub_nested(obj: Any, known_secrets: list[str] | None, *, keys: bool = False) -> Any:
+    if isinstance(obj, str):
+        return redact_known_secrets(obj, known_secrets)
+    if isinstance(obj, dict):
+        return {
+            (redact_known_secrets(str(k), known_secrets) if keys else str(k)):
+            _scrub_nested(v, known_secrets, keys=keys)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_scrub_nested(v, known_secrets, keys=keys) for v in obj]
+    return obj
+
+
+def _safe_finding(finding: Finding, known_secrets: list[str] | None = None) -> Finding:
     """Defense-in-depth choke point ensuring no finding ever renders raw secrets."""
     return Finding(
         rule_id=finding.rule_id,
         severity=finding.severity,
         title=finding.title,
-        message=redact_text(finding.message),
+        message=redact_known_secrets(finding.message, known_secrets),
         remediation=finding.remediation,
         source_file=finding.source_file,
         server_name=finding.server_name,
-        detail=redact_value(finding.detail),
+        detail=_scrub_nested(redact_value(finding.detail), known_secrets),
     )
+
+
+def _safe_server_info(server_info: dict[str, Any] | None, known_secrets: list[str] | None = None) -> dict[str, str]:
+    """Select only safe standard MCP serverInfo fields and scrub them through central redaction."""
+    if not isinstance(server_info, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in ("name", "title", "version"):
+        val = server_info.get(key)
+        if val is not None:
+            cleaned = redact_known_secrets(str(val).strip(), known_secrets)
+            if cleaned:
+                out[key] = cleaned
+    return out
 
 _ANSI_RESET = "\033[0m"
 _ANSI_BOLD = "\033[1m"
@@ -81,8 +116,59 @@ def _style(text: str, code: str, enabled: bool) -> str:
     return f"{code}{text}{_ANSI_RESET}" if enabled else text
 
 
+def _display_clusters(text: str):
+    """Group combining marks, emoji modifiers, regional pairs and ZWJ sequences."""
+    start = 0
+    width = 0
+    regional = False
+    for i, ch in enumerate(text):
+        flag = "\U0001f1e6" <= ch <= "\U0001f1ff"
+        if ch in ("\ufe0f", "\u20e3") and width:
+            width = 2
+            continue
+        if unicodedata.category(ch) in {"Mn", "Me", "Cf"} or "\U0001f3fb" <= ch <= "\U0001f3ff":
+            continue
+        cells = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if flag and regional:
+            width = 2
+            regional = False
+            continue
+        regional = flag
+        if i and text[i - 1] == "\u200d":
+            width = max(width, cells)
+            continue
+        if i:
+            yield text[start:i], width
+        start = i
+        width = cells
+    if text:
+        yield text[start:], width
+
+
 def _visible_len(text: str) -> int:
-    return len(_ANSI_ESCAPE_RE.sub("", text))
+    return sum(width for _, width in _display_clusters(_ANSI_ESCAPE_RE.sub("", text)))
+
+
+def _truncate_display(text: str, max_width: int) -> str:
+    if _visible_len(text) <= max_width:
+        return text
+    if max_width <= 3:
+        return "." * max(0, max_width)
+    out: list[str] = []
+    used = 0
+    limit = max_width - 3
+    for ch, w in _display_clusters(text):
+        if used + w > limit:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + "..."
+
+
+def _pad_display(text: str, width: int) -> str:
+    trimmed = _truncate_display(text, width)
+    pad = max(0, width - _visible_len(trimmed))
+    return trimmed + (" " * pad)
 
 
 def _section_heading(title: str, *, color: bool, use_unicode: bool, subtitle: str = "") -> str:
@@ -129,14 +215,14 @@ def _render_panel(
     tl, tr, bl, br, hz, vt = (
         ("╭", "╮", "╰", "╯", "─", "│") if use_unicode else ("+", "+", "+", "+", "-", "|")
     )
-    header_min = len(title) + (len(subtitle) + 5 if subtitle else 2)
+    header_min = _visible_len(title) + (_visible_len(subtitle) + 5 if subtitle else 2)
     max_body = max((_visible_len(ln) for ln in body_lines), default=0)
     inner = max(min_width, max_body, header_min)
 
     title_styled = _style(title, _ANSI_BOLD + _ANSI_BRIGHT_CYAN, color)
     if subtitle:
         sub_styled = _style(subtitle, _ANSI_DIM, color)
-        fill_len = max(1, inner - len(title) - len(subtitle) - 4)
+        fill_len = max(1, inner - _visible_len(title) - _visible_len(subtitle) - 4)
         top = (
             _style(f"{tl}{hz} ", _ANSI_DIM, color)
             + title_styled
@@ -145,7 +231,7 @@ def _render_panel(
             + _style(f" {hz}{tr}", _ANSI_DIM, color)
         )
     else:
-        fill_len = max(1, inner - len(title) - 1)
+        fill_len = max(1, inner - _visible_len(title) - 1)
         top = (
             _style(f"{tl}{hz} ", _ANSI_DIM, color)
             + title_styled
@@ -268,13 +354,13 @@ def format_table(
     )
 
     if quiet:
-        return "\n".join(lines)
+        return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
     lines.append("")
 
     if not report.configs:
         lines.append(_style("No MCP configuration files found.", _ANSI_YELLOW, color))
-        return "\n".join(lines)
+        return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
     # Live probe breakdown
     if report.probes:
@@ -310,9 +396,9 @@ def format_table(
                 if p.ok and total_mcp_tokens > 0
                 else ("0.0%" if p.ok else "-")
             )
-            name = p.server_name if len(p.server_name) <= 22 else p.server_name[:19] + "..."
+            name_cell = _pad_display(p.server_name, 22)
             lines.append(
-                f"  {name:<22} {status_cell} {lat:>9} {tools_str:>6} {tok_str:>9} {pct_str:>7} {share_str:>7}"
+                f"  {name_cell} {status_cell} {lat:>9} {tools_str:>6} {tok_str:>9} {pct_str:>7} {share_str:>7}"
             )
             if p.ok and p.tools:
                 heaviest = sorted(p.tools, key=lambda t: -t.estimated_tokens)[:3]
@@ -349,14 +435,12 @@ def format_table(
                     else (_ANSI_YELLOW if share_pct >= 15.0 else _ANSI_CYAN)
                 )
                 bar = _style_bar(share_pct, width=20, fill_color=bar_col, color=color, use_unicode=use_unicode)
-                sname = entry["server_name"]
-                if len(sname) > 16:
-                    sname = sname[:13] + "..."
+                sname_cell = _pad_display(entry["server_name"], 16)
                 sav = entry["savings_if_disabled"]
                 red_str = f"-{sav['mcp_overhead_reduction_pct']:.1f}%"
                 freed_ctx = context_window_percent(sav["tokens"], context_window)
                 lines.append(
-                    f"  #{idx} {sname:<16} {bar} "
+                    f"  #{idx} {sname_cell} {bar} "
                     f"{red_str:>7} MCP "
                     f"(-{sav['tokens']:,}t, frees {freed_ctx:.1f}% ctx)"
                 )
@@ -381,7 +465,7 @@ def format_table(
                 color,
             )
         )
-        return "\n".join(lines)
+        return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
     lines.append(
         _section_heading(f"Findings ({len(report.findings)})", color=color, use_unicode=use_unicode)
@@ -404,7 +488,7 @@ def format_table(
             f"  {_style(branch_end, _ANSI_DIM, color)} {_style(f'Fix: {f.remediation}', _ANSI_DIM, color)}"
         )
 
-    return "\n".join(lines)
+    return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
 
 def format_json(report: AuditReport, *, context_window: int = 128_000) -> str:
@@ -418,7 +502,7 @@ def format_json(report: AuditReport, *, context_window: int = 128_000) -> str:
     }
     if report.probes:
         payload["token_profile"] = build_token_profile(report.probes, context_window=context_window)
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return json.dumps(_scrub_nested(payload, _report_secrets(report)), indent=2, ensure_ascii=False)
 
 
 def format_markdown(report: AuditReport, *, context_window: int = 128_000) -> str:
@@ -494,7 +578,7 @@ def format_markdown(report: AuditReport, *, context_window: int = 128_000) -> st
 
     if not report.findings:
         lines.append("No issues detected.")
-        return "\n".join(lines)
+        return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
     lines.extend(
         [
@@ -511,7 +595,7 @@ def format_markdown(report: AuditReport, *, context_window: int = 128_000) -> st
         loc = f"`{_short_path(f.source_file)}`" if f.source_file else "-"
         lines.append(f"| **{f.severity.value.upper()}** | `{f.rule_id}` | {srv} | {loc} | {msg} |")
 
-    return "\n".join(lines)
+    return redact_known_secrets("\n".join(lines), _report_secrets(report))
 
 
 def _find_server_line(
@@ -617,7 +701,7 @@ def format_sarif(report: AuditReport) -> str:
             }
         ],
     }
-    return json.dumps(sarif, indent=2, ensure_ascii=False)
+    return json.dumps(_scrub_nested(sarif, _report_secrets(report)), indent=2, ensure_ascii=False)
 
 
 def format_discovery(
@@ -795,6 +879,16 @@ def build_safe_config_snippet(server: ServerConfig) -> dict[str, Any]:
     return {"mcpServers": {server.name: entry}}
 
 
+_STRICT_PIN_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9.]{1,24})?$")
+
+
+def _protocol_version(probe: ProbeResult, secrets: list[str]) -> str | None:
+    version = probe.protocol_version
+    if isinstance(version, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version):
+        return version if redact_known_secrets(version, secrets) == version else None
+    return None
+
+
 def _check_pin_hint(server: ServerConfig, probe: ProbeResult | None) -> str | None:
     if server.transport != "stdio" or not server.command or probe is None or not probe.ok:
         return None
@@ -802,7 +896,7 @@ def _check_pin_hint(server: ServerConfig, probe: ProbeResult | None) -> str | No
     if cmd not in ("npx", "npx.cmd", "uvx", "uvx.exe"):
         return None
     version = str(probe.server_info.get("version", "") or "").strip()
-    if not version or not re.match(r"^[0-9]+\.[0-9]+", version):
+    if not version or not _STRICT_PIN_VERSION_RE.match(version):
         return None
     op = "@" if cmd.startswith("npx") else "=="
     return f"Server reported version {version}; consider pinning your package argument with `{op}{version}`."
@@ -820,8 +914,10 @@ def format_check_table(
     top_n: int = 8,
     dry_run: bool = False,
     unicode: bool | None = None,
+    known_secrets: list[str] | None = None,
 ) -> str:
     """Render a pre-install MCP X-Ray report for terminal output."""
+    secrets = list(known_secrets) if known_secrets is not None else collect_server_known_secrets(server)
     use_unicode = supports_unicode() if unicode is None else unicode
     dot = "·" if use_unicode else "-"
     sep = " · " if use_unicode else " | "
@@ -840,8 +936,9 @@ def format_check_table(
         "HIGH RISK": _ANSI_BG_RED_WHITE,
     }
 
+    safe_target = redact_known_secrets(server.target_summary, secrets)
     card_lines: list[str] = [
-        f"{_style('Target', _ANSI_DIM, color)}   {_style(server.name, _ANSI_BOLD, color)} ({server.transport}) {dot} {server.target_summary}",
+        f"{_style('Target', _ANSI_DIM, color)}   {_style(redact_known_secrets(server.name, secrets), _ANSI_BOLD, color)} ({server.transport}) {dot} {safe_target}",
         f"{_style('Verdict', _ANSI_DIM, color)}  {_style(f'[{verdict}]', verdict_colors[verdict], color)}  {'; '.join(reasons)}",
     ]
 
@@ -860,12 +957,13 @@ def format_check_table(
                 if token_counting_mode.startswith("tiktoken:")
                 else ("exact" if is_exact else "est")
             )
-            srv_label = probe.server_info.get("name", "")
-            srv_ver = probe.server_info.get("version", "")
+            safe_info = _safe_server_info(probe.server_info, secrets)
+            srv_label = safe_info.get("name", "")
+            srv_ver = safe_info.get("version", "")
             if srv_label:
                 id_text = f"{srv_label} {srv_ver}".strip()
                 card_lines.append(
-                    f"{_style('Server', _ANSI_DIM, color)}   {id_text}{sep}protocol {probe.protocol_version or 'unknown'}{sep}{probe.latency_ms:.0f}ms"
+                    f"{_style('Server', _ANSI_DIM, color)}   {id_text}{sep}protocol {_protocol_version(probe, secrets) or 'unknown'}{sep}{probe.latency_ms:.0f}ms"
                 )
             card_lines.append(
                 f"{_style('Budget', _ANSI_DIM, color)}   "
@@ -876,7 +974,7 @@ def format_check_table(
         else:
             card_lines.append(
                 f"{_style('Error', _ANSI_DIM, color)}    "
-                + _style(redact_text(probe.error or "unknown error"), _ANSI_RED, color)
+                + _style(redact_known_secrets(probe.error or "unknown error", secrets), _ANSI_RED, color)
             )
 
     lines = _render_panel(
@@ -942,7 +1040,7 @@ def format_check_table(
         is_exact_tool = token_counting_mode.startswith("tiktoken:")
         t_prefix = "" if is_exact_tool else "~"
         for tc in shown:
-            tname = tc.name if len(tc.name) <= 32 else tc.name[:29] + "..."
+            tname_cell = _pad_display(redact_known_secrets(tc.name, secrets), 32)
             risk_col = (
                 _ANSI_BRIGHT_RED
                 if tc.risk == "high"
@@ -951,10 +1049,11 @@ def format_check_table(
             tags_str = ", ".join(tc.tags)
             if len(tags_str) > 26:
                 tags_str = tags_str[:23] + "..."
+            src_label = f"{tc.source} (!)" if tc.annotation_conflicts else tc.source
             lines.append(
-                f"  {tname:<32} {_style(f'{tc.risk.upper():<8}', risk_col, color)} "
+                f"  {tname_cell} {_style(f'{tc.risk.upper():<8}', risk_col, color)} "
                 f"{f'{t_prefix}{tc.estimated_tokens:,}':>8}  {tags_str:<26} "
-                f"{_style(tc.source, _ANSI_DIM, color)}"
+                f"{_style(src_label, _ANSI_YELLOW if tc.annotation_conflicts else _ANSI_DIM, color)}"
             )
 
     lines.append("")
@@ -970,7 +1069,7 @@ def format_check_table(
             )
         )
         for raw_f in sorted(findings, key=lambda item: (-item.severity.rank, item.rule_id)):
-            f = _safe_finding(raw_f)
+            f = _safe_finding(raw_f, secrets)
             badge = _severity_badge(f.severity, color)
             lines.append(f"  {badge} {_style(f.rule_id, _ANSI_BOLD, color)} {dot} {f.title}")
             lines.append(f"  {_style(branch_v, _ANSI_DIM, color)} {f.message}")
@@ -978,7 +1077,9 @@ def format_check_table(
                 f"  {_style(branch_end, _ANSI_DIM, color)} {_style(f'Fix: {f.remediation}', _ANSI_DIM, color)}"
             )
 
-    snippet_json = redact_text(json.dumps(build_safe_config_snippet(server), indent=2, ensure_ascii=False))
+    snippet_json = json.dumps(
+        _scrub_nested(build_safe_config_snippet(server), secrets, keys=True), indent=2, ensure_ascii=False
+    )
     lines.append("")
     lines.append(
         _section_heading(
@@ -992,7 +1093,7 @@ def format_check_table(
         lines.append(f"  {_style(branch_v, _ANSI_DIM, color)} {sl}")
     pin_hint = _check_pin_hint(server, probe)
     if pin_hint:
-        lines.append(f"  {_style(f'Tip: {pin_hint}', _ANSI_CYAN, color)}")
+        lines.append(f"  {_style(f'Tip: {redact_known_secrets(pin_hint, secrets)}', _ANSI_CYAN, color)}")
 
     return "\n".join(lines)
 
@@ -1007,18 +1108,21 @@ def format_check_markdown(
     token_counting_mode: str = "estimated",
     top_n: int = 8,
     dry_run: bool = False,
+    known_secrets: list[str] | None = None,
 ) -> str:
     """Render a pre-install MCP X-Ray report as Markdown."""
+    secrets = list(known_secrets) if known_secrets is not None else collect_server_known_secrets(server)
     if capabilities is None and probe is not None and probe.ok:
         capabilities = summarize_capabilities(probe.tools)
 
     verdict, reasons = compute_check_verdict(
         findings, probe, capabilities, context_window=context_window, dry_run=dry_run
     )
+    safe_target = redact_known_secrets(server.target_summary, secrets)
     lines = [
-        f"# mcp-audit check — `{server.name}`",
+        f"# mcp-audit check — `{redact_known_secrets(server.name, secrets)}`",
         "",
-        f"- **Target:** `{server.target_summary}` (`{server.transport}`)",
+        f"- **Target:** `{safe_target}` (`{server.transport}`)",
         f"- **Verdict:** **{verdict}** ({'; '.join(reasons)})",
     ]
     if dry_run:
@@ -1026,12 +1130,16 @@ def format_check_markdown(
     elif probe is not None and probe.ok:
         pct = context_window_percent(probe.total_schema_tokens, context_window)
         prefix = "" if token_counting_mode != "estimated" else "~"
+        safe_info = _safe_server_info(probe.server_info, secrets)
+        if safe_info.get("name"):
+            id_text = f"{safe_info.get('name', '')} {safe_info.get('version', '')}".strip()
+            lines.append(f"- **Server:** `{id_text}` (protocol `{_protocol_version(probe, secrets) or 'unknown'}`)")
         lines.append(
             f"- **Footprint:** {len(probe.tools)} tools, {prefix}{probe.total_schema_tokens:,} tokens "
             f"({pct:.1f}% of {context_window // 1000}k), {probe.latency_ms:.0f}ms"
         )
     elif probe is not None and probe.error:
-        lines.append(f"- **Probe Error:** `{redact_text(probe.error)}`")
+        lines.append(f"- **Probe Error:** `{redact_known_secrets(probe.error, secrets)}`")
 
     if capabilities is not None and capabilities.tools:
         lines.extend(
@@ -1067,9 +1175,10 @@ def format_check_markdown(
         )
         t_prefix = "" if token_counting_mode.startswith("tiktoken:") else "~"
         for tc in ranked:
+            src_label = f"{tc.source} (conflict)" if tc.annotation_conflicts else tc.source
             lines.append(
-                f"| `{tc.name}` | {tc.risk.upper()} | {t_prefix}{tc.estimated_tokens:,} | "
-                f"{', '.join(tc.tags)} | {tc.source} |"
+                f"| `{redact_known_secrets(tc.name, secrets)}` | {tc.risk.upper()} | {t_prefix}{tc.estimated_tokens:,} | "
+                f"{', '.join(tc.tags)} | {src_label} |"
             )
 
     lines.extend(["", "## Security Findings", ""])
@@ -1078,16 +1187,18 @@ def format_check_markdown(
     else:
         lines.extend(["| Severity | Rule | Message | Fix |", "|---|---|---|---|"])
         for raw_f in sorted(findings, key=lambda item: (-item.severity.rank, item.rule_id)):
-            f = _safe_finding(raw_f)
+            f = _safe_finding(raw_f, secrets)
             msg = f.message.replace("|", "\\|")
             fix = f.remediation.replace("|", "\\|")
             lines.append(f"| **{f.severity.value.upper()}** | `{f.rule_id}` | {msg} | {fix} |")
 
-    snippet_json = redact_text(json.dumps(build_safe_config_snippet(server), indent=2, ensure_ascii=False))
+    snippet_json = json.dumps(
+        _scrub_nested(build_safe_config_snippet(server), secrets, keys=True), indent=2, ensure_ascii=False
+    )
     lines.extend(["", "## Safe Config Snippet", "", "```json", snippet_json, "```"])
     pin_hint = _check_pin_hint(server, probe)
     if pin_hint:
-        lines.extend(["", f"> {pin_hint}"])
+        lines.extend(["", f"> {redact_known_secrets(pin_hint, secrets)}"])
     return "\n".join(lines)
 
 
@@ -1100,18 +1211,29 @@ def format_check_json(
     context_window: int = 128_000,
     token_counting_mode: str = "estimated",
     dry_run: bool = False,
+    known_secrets: list[str] | None = None,
 ) -> str:
     """Render a pre-install MCP X-Ray report as machine-readable JSON."""
+    secrets = list(known_secrets) if known_secrets is not None else collect_server_known_secrets(server)
     if capabilities is None and probe is not None and probe.ok:
         capabilities = summarize_capabilities(probe.tools)
 
     verdict, reasons = compute_check_verdict(
         findings, probe, capabilities, context_window=context_window, dry_run=dry_run
     )
-    safe_findings = [_safe_finding(f).to_dict() for f in findings]
-    snippet = json.loads(
-        redact_text(json.dumps(build_safe_config_snippet(server), ensure_ascii=False))
-    )
+    safe_findings = [_safe_finding(f, secrets).to_dict() for f in findings]
+    snippet = _scrub_nested(build_safe_config_snippet(server), secrets, keys=True)
+
+    safe_probe_dict: dict[str, Any] | None = None
+    if probe is not None:
+        raw_p = probe.to_dict()
+        raw_p["protocol_version"] = _protocol_version(probe, secrets)
+        raw_p["server_info"] = _safe_server_info(probe.server_info, secrets)
+        raw_p["error"] = redact_known_secrets(probe.error, secrets) if probe.error else None
+        raw_p["context_window_percent"] = round(
+            context_window_percent(probe.total_schema_tokens, context_window), 2
+        )
+        safe_probe_dict = raw_p
 
     payload: dict[str, Any] = {
         "tool": "mcp-audit",
@@ -1121,26 +1243,16 @@ def format_check_json(
         "target": {
             "name": server.name,
             "transport": server.transport,
-            "summary": server.target_summary,
+            "summary": redact_known_secrets(server.target_summary, secrets),
         },
         "verdict": verdict,
         "verdict_reasons": reasons,
         "context_window": context_window,
         "token_counting_mode": token_counting_mode,
-        "probe": (
-            {
-                **probe.to_dict(),
-                "error": redact_text(probe.error) if probe.error else None,
-                "context_window_percent": round(
-                    context_window_percent(probe.total_schema_tokens, context_window), 2
-                ),
-            }
-            if probe is not None
-            else None
-        ),
+        "probe": safe_probe_dict,
         "capabilities": capabilities.to_dict() if capabilities is not None else None,
         "findings": safe_findings,
         "safe_config_snippet": snippet,
         "pin_hint": _check_pin_hint(server, probe),
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return json.dumps(_scrub_nested(payload, secrets), indent=2, ensure_ascii=False)

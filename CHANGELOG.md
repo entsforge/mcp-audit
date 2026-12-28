@@ -1,11 +1,30 @@
 # Changelog
 
-[English](#060---2026-12-19) | [한국어](#한국어-변경-이력)
+[English](#070---2026-12-28) | [한국어](#한국어-변경-이력)
 
 All notable changes to `mcp-audit` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.7.0] - 2026-12-28
+
+### Security & Reliability Hardening
+- **Defense-in-Depth CI & Action Gates (`action.yml`, `cli.py`)**:
+  - Disabled `argparse` option abbreviation (`allow_abbrev=False`), added CLI-enforced `--no-live-probe` and `-- "$INPUT_PATH"` argument termination, and blocked output/format flag injection via `extra-args`.
+  - Added `--summary-output` so `action.yml` runs the audit once and renders both the primary report and `$GITHUB_STEP_SUMMARY` from the exact same `AuditReport`, without deleting pre-existing user files or overwriting input configs.
+  - Added `--strict-token-budget` (enabled automatically when `max-tokens` is set in `action.yml`): rejects static `scan` (exit 2), fails on budget overrun even for a single server or `--fail-on none` (exit 1), and exits 2 if parse/probe failures prevent verifying the total budget.
+- **Expanded Secret Redaction (`redaction.py`, `formatters.py`, `fixer.py`)**:
+  - Scrubbed caller-supplied opaque secrets (`--env`/`--header`/URL passwords) from `check` errors, tool names, protocol versions, safe config snippets (before JSON serialization), and `serverInfo` fields; tightened pin-version validation and matched provider token prefixes after `_` (e.g. `cfg_ghp_...`) including unified diff headers.
+- **Transactional Profile Store v2 & Atomic Multi-File Rollback (`profiles.py`, `fixer.py`)**:
+  - Upgraded profiles to schema v2 (`entries` anchored by file path, container, and raw server key) with list-entry re-matching by unique name, strict JSON schema/type validation, refusal to overwrite MCP config files with `--file`, and explicit conflict rejection for ambiguous legacy v1 profiles.
+  - Upgraded `apply_patches()` via `commit_files()` to stage configs, `.orig.bak` (preserved once), `.bak`, and profile updates in one recoverable batch with reverse-order rollback on failure.
+  - Fixed `profile shrink` to map measured probes back to exact `(file, container, raw_key)` entries, protect `--keep` targets accurately, and report `budget_met=False` on failed probes or uneditable TOML configs.
+
+### Improved
+- **Capability Classifier & Terminal Rendering (`capabilities.py`, `formatters.py`, `cli.py`)**:
+  - Eliminated false positives on shell-history read tools (`read_shell_history`, `"Inspect shell command history."`) and preserved inferred write/destructive/network evidence with `annotation_conflicts` when server annotations disagree.
+  - Added East Asian wide-character, combining-mark, and ZWJ emoji cluster width calculation for terminal panels/tables and universal `_safe_print()` JSON-compatible ASCII escaping across stdout/stderr/argparse.
 
 ## [0.6.0] - 2026-12-19
 
@@ -72,6 +91,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 ## 한국어 변경 이력
+
+### [0.7.0] - 2026-12-28
+
+#### 보안 및 신뢰성 강화
+- **CI · Action 이중 방어 및 단일 실행 요약 (`action.yml`, `cli.py`)**:
+  - 전 파서에 `allow_abbrev=False`를 적용하고 CLI 자체 `--no-live-probe` 강제 플래그와 `-- "$INPUT_PATH"` 위치 인자 분리, `extra-args`를 통한 출력/포맷 플래그 주입 차단을 추가했습니다.
+  - `--summary-output` 옵션을 추가해 `action.yml`이 감사를 단 한 번만 실행하고 동일한 `AuditReport`로 본문과 `$GITHUB_STEP_SUMMARY`를 렌더링하도록 개선했으며, 입력/출력 동일 파일 덮어쓰기 및 기존 파일 선삭제 위험을 제거했습니다.
+  - `--strict-token-budget`을 추가했습니다(`action.yml`의 `max-tokens` 연동): 정적 `scan`은 즉시 종료 코드 2로 거부하고, 단일 서버이거나 `--fail-on none`이어도 예산 초과 시 종료 코드 1, 파싱/프로브 실패로 전체 예산을 검증할 수 없으면 종료 코드 2를 반환합니다.
+- **시크릿 마스킹 경계 전면 확장 (`redaction.py`, `formatters.py`, `fixer.py`)**:
+  - `--env` / `--header` / URL 비밀번호로 전달된 불투명 시크릿 원문이 `check` 오류, 도구 이름, 프로토콜 버전, `serverInfo`, JSON 스니펫(직렬화 전 키·값 정제)에 남지 않도록 차단했습니다.
+  - `_` 뒤 접두사(`cfg_ghp_...`)와 diff 경로 헤더까지 마스킹하고 핀 힌트 버전 형식을 엄격히 검증합니다.
+- **프로필 v2 스키마 & 원자적 다중 파일 롤백 (`profiles.py`, `fixer.py`)**:
+  - 프로필을 파일·컨테이너·원본 키 기준의 v2 스키마(`entries`)로 저장하고, 리스트형 설정의 고유 이름 재식별, 엄격한 JSON 타입 검증, MCP 설정 동일 파일 덮어쓰기 차단, 모호한 v1 이름 충돌 거부를 적용했습니다.
+  - `commit_files()`로 설정·최초 `.orig.bak`(1회 보존)·최근 `.bak`·프로필 저장소를 단일 복구 경계로 묶어 실패 시 역순 롤백합니다.
+  - `profile shrink`가 측정 순번과 원본 `(파일, 컨테이너, 원본 키)`를 정확히 연결해 `--keep` 보호 대상이 꺼지지 않도록 하고, 프로브 실패나 TOML 미편집 시 `budget_met=False`를 정직하게 보고합니다.
+
+#### 개선
+- **권한 분류기 및 터미널 표시 폭/인코딩 개선 (`capabilities.py`, `formatters.py`, `cli.py`)**:
+  - `read_shell_history` / `"Inspect shell command history."` 같은 조회 도구의 `shell_exec` 오탐을 제거하고, 서버 어노테이션과 쓰기·파괴·네트워크 근거가 충돌할 때 근거를 지우지 않고 `annotation_conflicts`로 기록합니다.
+  - 한글 전각·결합 문자·ZWJ 이모지 클러스터 기준 터미널 표시 폭 계산과 모든 stdout/stderr/argparse 경로의 `_safe_print()` ASCII 안전 이스케이프를 적용했습니다.
 
 ### [0.6.0] - 2026-12-19
 

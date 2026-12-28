@@ -99,7 +99,7 @@ mcp-audit init
 ```text
 $ mcp-audit probe examples/sample.mcp.json --no-user --server demo-clean --server demo-poisoned --sort tokens
 
-╭─ mcp-audit v0.6.0 ──────────────────────── MCP Security & Token Budget Auditor ─╮
+╭─ mcp-audit v0.7.0 ──────────────────────── MCP Security & Token Budget Auditor ─╮
 │ Configs: 1 · Servers: 2 · Findings: 1 · Schema tokens: ~189 (0.1% of 128k, est) │
 │ CRITICAL: 0   HIGH: 1   MEDIUM: 0   LOW: 0   INFO: 0                            │
 ╰─────────────────────────────────────────────────────────────────────────────────╯
@@ -222,7 +222,7 @@ context_window = 128000
 ```yaml
 repos:
   - repo: https://github.com/entsforge/mcp-audit
-    rev: v0.6.0
+    rev: v0.7.0
     hooks:
       - id: mcp-audit
 ```
@@ -240,7 +240,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: entsforge/mcp-audit@v0.6.0
+      - uses: entsforge/mcp-audit@v0.7.0
         with:
           fail-on: high
           upload-sarif: true

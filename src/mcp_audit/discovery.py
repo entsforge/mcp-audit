@@ -281,6 +281,7 @@ def _normalize_server(
 
 def _extract_server_block(
     block: Any,
+    container_id: str,
     source_file: Path,
     client: str,
     scope: str,
@@ -288,13 +289,19 @@ def _extract_server_block(
     servers: list[ServerConfig] = []
     if isinstance(block, dict):
         for name, entry in block.items():
-            servers.append(_normalize_server(str(name), entry, source_file, client, scope))
+            server = _normalize_server(str(name), entry, source_file, client, scope)
+            server.container_id = container_id
+            server.raw_key = str(name)
+            servers.append(server)
     elif isinstance(block, list):
         # Continue.dev supports list-based `mcpServers: [{name, command, ...}]`
         for idx, entry in enumerate(block):
             if isinstance(entry, dict):
                 name = str(entry.get("name") or f"server-{idx + 1}")
-                servers.append(_normalize_server(name, entry, source_file, client, scope))
+                server = _normalize_server(name, entry, source_file, client, scope)
+                server.container_id = f"{container_id}[{idx}]"
+                server.raw_key = name
+                servers.append(server)
     return servers
 
 
@@ -309,21 +316,22 @@ def _extract_servers_from_mapping(
     # Primary top-level containers used across MCP clients (incl. Zed context_servers & Continue.dev list)
     for key in ("mcpServers", "mcp_servers", "servers", "context_servers"):
         if key in data:
-            servers.extend(_extract_server_block(data.get(key), source_file, client, scope))
+            servers.extend(_extract_server_block(data.get(key), key, source_file, client, scope))
 
     # Continue.dev legacy `experimental.modelContextProtocolServers`
     experimental = data.get("experimental")
     if isinstance(experimental, dict):
         legacy = experimental.get("modelContextProtocolServers")
         if legacy is not None:
-            servers.extend(_extract_server_block(legacy, source_file, client, scope))
+            servers.extend(_extract_server_block(legacy, "experimental.modelContextProtocolServers", source_file, client, scope))
 
     # Nested `mcp: { servers: { ... } }` (e.g. VS Code settings.json)
     mcp_block = data.get("mcp")
     if isinstance(mcp_block, dict):
-        nested = mcp_block.get("servers") or mcp_block.get("mcpServers")
+        nested_key = "servers" if mcp_block.get("servers") else "mcpServers"
+        nested = mcp_block.get(nested_key)
         if nested is not None:
-            servers.extend(_extract_server_block(nested, source_file, client, scope))
+            servers.extend(_extract_server_block(nested, f"mcp.{nested_key}", source_file, client, scope))
 
     # Claude Code ~/.claude.json per-project `projects.<path>.mcpServers`
     projects = data.get("projects")
@@ -341,6 +349,8 @@ def _extract_servers_from_mapping(
                         client,
                         scope,
                     )
+                    srv.container_id = f"projects[{proj_path}].mcpServers"
+                    srv.raw_key = str(name)
                     servers.append(srv)
 
     return servers
@@ -358,7 +368,7 @@ def parse_config_file(
 
     try:
         raw_text = resolved.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return ConfigFile(
             path=resolved,
             client=detected_client,

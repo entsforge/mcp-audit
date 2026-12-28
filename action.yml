@@ -48,9 +48,9 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'Pinned mcp-audit-kit version from PyPI.'
+    description: 'Pinned mcp-audit-kit version from PyPI (>=0.7.0) or "source" to run the bundled action source.'
     required: false
-    default: '0.6.0'
+    default: '0.7.0'
   extra-args:
     description: 'Optional additional CLI flags (e.g. --sort tokens --timeout 20).'
     required: false
@@ -108,12 +108,23 @@ runs:
           if (( ${#EXTRA_ARR[@]} > 0 )); then
             for arg in "${EXTRA_ARR[@]}"; do
               case "$arg" in
-                --probe|--save-baseline|--save-baseline=*|--baseline|--baseline=*)
+                --probe|--probe=*|--save-baseline|--save-baseline=*|--baseline|--baseline=*)
                   echo "::error::Refusing live-probing flag '$arg' in CI without 'allow-probe: true'. Live probing executes configured server commands and must NOT be run on untrusted fork PRs or pull_request_target."
                   exit 2
                   ;;
               esac
             done
+          fi
+        fi
+
+        if [[ -n "$INPUT_MAX_TOKENS" ]]; then
+          if ! [[ "$INPUT_MAX_TOKENS" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid max-tokens '$INPUT_MAX_TOKENS'. Expected a non-negative integer."
+            exit 2
+          fi
+          if [[ "$INPUT_COMMAND" == "scan" && "$INPUT_ALLOW_PROBE" != "true" ]]; then
+            echo "::error::'max-tokens' requires live probing (set command: probe and allow-probe: true). Static scan cannot measure tool-schema token budgets."
+            exit 2
           fi
         fi
 
@@ -126,57 +137,73 @@ runs:
           fi
         fi
 
-        ARGS=("$INPUT_COMMAND" "$INPUT_PATH" "--no-user" "--format" "$FMT" "--fail-on" "$INPUT_FAIL_ON")
+        # Only the action may choose report destinations or set the strict budget.
+        for arg in "${EXTRA_ARR[@]}"; do
+          case "$arg" in
+            --|--output|--output=*|-o*|--summary-output|--summary-output=*|--format|--format=*)
+              echo "::error::Use the action inputs for report format and paths."
+              exit 2
+              ;;
+          esac
+        done
+        if [[ "$OUT_FILE" == *$'\n'* || "$OUT_FILE" == *$'\r'* ]]; then
+          echo "::error::Invalid output path."
+          exit 2
+        fi
+        if [[ -n "$OUT_FILE" && "$OUT_FILE" -ef "$INPUT_PATH" ]]; then
+          echo "::error::Input and output must be distinct files."
+          exit 2
+        fi
+
+        if [[ "$INPUT_VERSION" == "source" ]]; then
+          # Isolated Python imports only this action's source, regardless of the audited workspace.
+          CLI=(uv run --no-project --no-config --python '>=3.11' -- python -I -B -c '
+        import sys
+        sys.path.insert(0, sys.argv.pop(1))
+        from mcp_audit.cli import main
+        sys.exit(main())
+        ' "$GITHUB_ACTION_PATH/src")
+        elif [[ "$INPUT_VERSION" =~ ^([1-9][0-9]*\.[0-9]+|0\.([7-9]|[1-9][0-9]+))\.[0-9]+$ ]]; then
+          CLI=(uvx "mcp-audit-kit==${INPUT_VERSION}")
+        else
+          echo "::error::Incompatible CLI version '$INPUT_VERSION'. Use 'source' or a pinned release supporting --no-live-probe and --summary-output (>=0.7.0)."
+          exit 2
+        fi
+
+        ARGS=("$INPUT_COMMAND" "--no-user" "--format" "$FMT" "--fail-on" "$INPUT_FAIL_ON")
+        if [[ "$INPUT_ALLOW_PROBE" != "true" ]]; then
+          ARGS+=("--no-live-probe")
+        fi
         if [[ "$INPUT_NO_CONFIG" == "true" ]]; then
           ARGS+=("--no-config")
         fi
+        ARGS+=("${EXTRA_ARR[@]}")
+        if [[ -n "$INPUT_MAX_TOKENS" ]]; then
+          ARGS+=("--max-total-tokens" "$INPUT_MAX_TOKENS" "--strict-token-budget")
+        fi
+        # The CLI validates discovered inputs and stages sibling files before committing both outputs.
         if [[ -n "$OUT_FILE" ]]; then
           ARGS+=("--output" "$OUT_FILE")
         fi
-        if [[ -n "$INPUT_MAX_TOKENS" ]]; then
-          if ! [[ "$INPUT_MAX_TOKENS" =~ ^[0-9]+$ ]]; then
-            echo "::error::Invalid max-tokens '$INPUT_MAX_TOKENS'. Expected a non-negative integer."
-            exit 2
-          fi
-          ARGS+=("--max-total-tokens" "$INPUT_MAX_TOKENS")
+        TMP_SUMMARY=""
+        if [[ -n "$OUT_FILE" || ( "$INPUT_STEP_SUMMARY" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ) ]]; then
+          TMP_SUMMARY="$(mktemp)"
+          trap 'rm -f -- "$TMP_SUMMARY"' EXIT
+          ARGS+=("--summary-output" "$TMP_SUMMARY")
         fi
-        if (( ${#EXTRA_ARR[@]} > 0 )); then
-          ARGS+=("${EXTRA_ARR[@]}")
+        ARGS+=("--" "$INPUT_PATH")
+
+        CODE=0
+        "${CLI[@]}" "${ARGS[@]}" || CODE=$?
+        if [[ ! -s "$TMP_SUMMARY" || "$CODE" -gt 1 ]]; then
+          OUT_FILE=""
         fi
-
-        PKG_SPEC="mcp-audit-kit==${INPUT_VERSION}"
-        set +e
-        uvx "$PKG_SPEC" "${ARGS[@]}"
-        CODE=$?
-        set -e
-
         if [[ "$INPUT_STEP_SUMMARY" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-          set +e
-          if [[ "$FMT" == "markdown" && -n "$OUT_FILE" && -f "$OUT_FILE" ]]; then
-            cat "$OUT_FILE" >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$INPUT_COMMAND" == "scan" ]]; then
-            SUMMARY_ARGS=("scan" "$INPUT_PATH" "--no-user" "--format" "markdown" "--fail-on" "none")
-            if [[ "$INPUT_NO_CONFIG" == "true" ]]; then
-              SUMMARY_ARGS+=("--no-config")
-            fi
-            if [[ -n "$INPUT_MAX_TOKENS" ]]; then
-              SUMMARY_ARGS+=("--max-total-tokens" "$INPUT_MAX_TOKENS")
-            fi
-            if (( ${#EXTRA_ARR[@]} > 0 )); then
-              SUMMARY_ARGS+=("${EXTRA_ARR[@]}")
-            fi
-            uvx "$PKG_SPEC" "${SUMMARY_ARGS[@]}" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          if [[ -s "$TMP_SUMMARY" && "$CODE" -le 1 ]]; then
+            cat -- "$TMP_SUMMARY" >> "$GITHUB_STEP_SUMMARY"
           else
-            # Avoid spawning live MCP servers twice when command is `probe`
-            {
-              echo "## mcp-audit (${INPUT_COMMAND})"
-              echo ""
-              echo "- **Target:** \`${INPUT_PATH}\`"
-              echo "- **Exit code:** \`${CODE}\` (\`fail-on: ${INPUT_FAIL_ON}\`)"
-              echo "- Tip: set \`format: markdown\` and \`output: mcp-audit.md\` to embed the full live probe table in Step Summary without probing servers twice."
-            } >> "$GITHUB_STEP_SUMMARY"
+            echo "## mcp-audit ($INPUT_COMMAND) — exit code $CODE" >> "$GITHUB_STEP_SUMMARY"
           fi
-          set -e
         fi
 
         echo "exit-code=${CODE}" >> "$GITHUB_OUTPUT"

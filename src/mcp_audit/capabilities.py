@@ -35,11 +35,10 @@ _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 # Word-level signals checked against tokenized tool names
-_SHELL_EXEC_VERBS = frozenset(
-    {"exec", "execute", "shell", "bash", "sh", "zsh", "powershell", "cmd", "terminal", "eval", "spawn"}
-)
+_SHELL_EXEC_VERBS = frozenset({"exec", "execute", "eval", "spawn"})
+_SHELL_INTERPRETER_TOKENS = frozenset({"shell", "bash", "sh", "zsh", "powershell", "cmd", "terminal"})
 _SHELL_EXEC_NOUNS = frozenset(
-    {"command", "shell", "bash", "terminal", "process", "script", "code", "repl", "subprocess"}
+    {"command", "shell", "bash", "sh", "zsh", "powershell", "cmd", "terminal", "process", "script", "code", "repl", "subprocess"}
 )
 _RUN_VERBS = frozenset({"run", "start", "launch", "invoke"})
 
@@ -147,8 +146,10 @@ _READ_ONLY_VERBS = frozenset(
 
 # High-precision description phrase patterns (avoid matching unrelated words)
 _DESC_SHELL_RE = re.compile(
-    r"\b(?:execute|run|spawn|invoke)\s+(?:a\s+|an\s+|arbitrary\s+|the\s+)?(?:shell|bash|terminal|system|os|cli)\s*(?:command|script|process)?\b"
-    r"|\b(?:shell\s+command|command\s+line|execute\s+arbitrary\s+code|run\s+code\s+in)\b",
+    r"\b(?:executes?|runs?|spawns?|invokes?|launch(?:es)?)\s+"
+    r"(?:(?:a|an|arbitrary|the)\s+)*(?:(?:shell|bash|terminal|system|os|cli)\b"
+    r"|command(?:s|\s+line)?\b|code\b)"
+    r"|\b(?:shell\s+command|command\s+line)\s+execution\b",
     re.IGNORECASE,
 )
 _DESC_DESTRUCTIVE_RE = re.compile(
@@ -191,9 +192,10 @@ class ToolCapability:
     risk: str = "low"  # "high" | "medium" | "low"
     source: str = "inferred"  # "annotated" | "inferred" | "mixed"
     annotations: dict[str, Any] = field(default_factory=dict)
+    annotation_conflicts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "estimated_tokens": self.estimated_tokens,
             "tags": list(self.tags),
@@ -201,6 +203,9 @@ class ToolCapability:
             "source": self.source,
             "annotations": dict(self.annotations),
         }
+        if self.annotation_conflicts:
+            data["annotation_conflicts"] = list(self.annotation_conflicts)
+        return data
 
 
 @dataclass
@@ -238,49 +243,65 @@ def classify_tool(tool: ToolInfo) -> ToolCapability:
     desc = tool.description or ""
 
     tags: list[str] = []
+    conflicts: list[str] = []
     used_annotation = False
     used_inference = False
 
     # 1. Shell / code execution (always checked even if annotations claim readOnly)
-    is_shell_name = bool(name_set & _SHELL_EXEC_VERBS) or (
-        bool(name_set & _RUN_VERBS) and bool(name_set & _SHELL_EXEC_NOUNS)
+    # Bare interpreter names (e.g. `bash`, `shell`) count as execution, while compound read
+    # queries like `read_shell_history` do NOT unless paired with an exec/run verb.
+    is_bare_interpreter = len(name_tokens) == 1 and bool(name_set & _SHELL_INTERPRETER_TOKENS)
+    is_shell_name = (
+        bool(name_set & _SHELL_EXEC_VERBS)
+        or is_bare_interpreter
+        or (bool(name_set & _RUN_VERBS) and bool(name_set & _SHELL_EXEC_NOUNS))
     )
     is_shell_desc = bool(_DESC_SHELL_RE.search(desc))
     if is_shell_name or is_shell_desc:
         tags.append("shell_exec")
         used_inference = True
+        if read_only_hint is True:
+            conflicts.append("readOnlyHint=true conflicts with inferred shell_exec")
 
-    # 2. Destructive actions
+    # 2. Destructive actions (keep strong inferred evidence even if destructiveHint=false)
+    inferred_destructive = bool(name_set & _DESTRUCTIVE_VERBS) or bool(_DESC_DESTRUCTIVE_RE.search(desc))
     if destructive_hint is True:
         tags.append("destructive")
         used_annotation = True
-    elif destructive_hint is not False and (
-        bool(name_set & _DESTRUCTIVE_VERBS) or bool(_DESC_DESTRUCTIVE_RE.search(desc))
-    ):
+    elif inferred_destructive:
         tags.append("destructive")
         used_inference = True
+        if destructive_hint is False:
+            conflicts.append("destructiveHint=false conflicts with inferred destructive")
+        if read_only_hint is True:
+            conflicts.append("readOnlyHint=true conflicts with inferred destructive")
 
-    # 3. File write / local mutation
+    # 3. File write / local mutation (never silently erased by readOnlyHint=true)
     is_file_write_name = bool(name_set & _FILE_WRITE_VERBS) or (
         bool(name_set & _CREATE_VERBS)
         and (bool(name_set & _FILE_NOUNS) or ("path" in prop_tokens and "content" in prop_tokens))
     )
     is_file_write_desc = bool(_DESC_FILE_WRITE_RE.search(desc))
-    if (is_file_write_name or is_file_write_desc) and read_only_hint is not True:
+    if is_file_write_name or is_file_write_desc:
         tags.append("file_write")
         used_inference = True
+        if read_only_hint is True:
+            conflicts.append("readOnlyHint=true conflicts with inferred file_write")
 
     # 4. Network / external world access
-    if open_world_hint is True:
-        tags.append("network")
-        used_annotation = True
-    elif open_world_hint is not False and (
+    inferred_network = (
         bool(name_set & _NETWORK_NAME_TOKENS)
         or bool(_DESC_NETWORK_RE.search(desc))
         or ("url" in prop_tokens and not (name_set & _FILE_NOUNS))
-    ):
+    )
+    if open_world_hint is True:
+        tags.append("network")
+        used_annotation = True
+    elif inferred_network:
         tags.append("network")
         used_inference = True
+        if open_world_hint is False:
+            conflicts.append("openWorldHint=false conflicts with inferred network")
 
     # 5. Read-only (when no mutating/exec capability is present)
     mutating = any(t in tags for t in ("shell_exec", "destructive", "file_write"))
@@ -309,7 +330,7 @@ def classify_tool(tool: ToolInfo) -> ToolCapability:
     else:
         risk = "low"
 
-    if used_annotation and used_inference:
+    if (used_annotation and used_inference) or (conflicts and has_annotation):
         source = "mixed"
     elif used_annotation:
         source = "annotated"
@@ -327,6 +348,7 @@ def classify_tool(tool: ToolInfo) -> ToolCapability:
             for k, v in ann.items()
             if k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
         },
+        annotation_conflicts=conflicts,
     )
 
 

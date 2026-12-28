@@ -1545,13 +1545,13 @@ def evaluate_probe_results(
     # MA102: Combined total token budget across all probed servers
     total_tokens = sum(p.total_schema_tokens for p in probes if p.ok)
     ok_count = sum(1 for p in probes if p.ok)
-    if ok_count > 1 and total_tokens > pol.max_total_tokens:
+    if ok_count >= 1 and total_tokens > pol.max_total_tokens:
         pct = (total_tokens / pol.context_window) * 100
         findings.append(
             _make_finding(
                 "MA102",
                 (
-                    f"Combined {ok_count} MCP servers inject ~{total_tokens:,} schema tokens "
+                    f"Combined {ok_count} MCP server(s) inject ~{total_tokens:,} schema tokens "
                     f"per turn ({pct:.1f}% of a {pol.context_window:,}-token context window; "
                     f"budget: {pol.max_total_tokens:,})."
                 ),

@@ -15,7 +15,13 @@ from mcp_audit import __version__
 from mcp_audit.baseline import compare_baseline, load_baseline, save_baseline
 from mcp_audit.capabilities import summarize_capabilities
 from mcp_audit.discovery import discover_configs
-from mcp_audit.fixer import apply_patches, plan_secret_fixes, plan_server_toggle
+from mcp_audit.fixer import (
+    apply_patches,
+    commit_files,
+    plan_scoped_server_states,
+    plan_secret_fixes,
+    plan_server_toggle,
+)
 from mcp_audit.formatters import (
     format_check_json,
     format_check_markdown,
@@ -35,11 +41,14 @@ from mcp_audit.profiles import (
     capture_profile_state,
     compute_budget_shrink,
     default_profiles_path,
+    encode_profiles,
     load_profiles,
     plan_profile_apply,
     save_profiles,
     validate_profile_name,
+    validate_profiles_store_path,
 )
+from mcp_audit.redaction import collect_server_known_secrets, redact_known_secrets, redact_text
 from mcp_audit.rules import (
     AuditPolicy,
     evaluate_probe_results,
@@ -52,6 +61,25 @@ from mcp_audit.tokens import (
     count_tiktoken_tool_tokens,
     load_tiktoken_encoding,
 )
+
+
+def _safe_print(text: str, *, stream=None, end: str = "\n") -> None:
+    """Write text to stdout/stderr without crashing on strict ASCII or legacy encodings."""
+    target = sys.stdout if stream is None else stream
+    if target is sys.stderr:
+        text = redact_text(text)
+    try:
+        print(text, file=target, end=end)
+    except UnicodeEncodeError:
+        # Use JSON-compatible surrogate pairs even for non-BMP characters.
+        safe = re.sub(r"[^\x00-\x7f]", lambda m: json.dumps(m[0], ensure_ascii=True)[1:-1], text)
+        print(safe, file=target, end=end)
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            _safe_print(message, stream=file if file is not None else sys.stderr, end="")
 
 
 def _parse_severity(value: str) -> Severity | None:
@@ -96,6 +124,9 @@ def _add_common_audit_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="Write formatted report to a file instead of stdout.",
+    )
+    parser.add_argument(
+        "--summary-output", type=Path, help="Write a Markdown summary of this same audit."
     )
     parser.add_argument(
         "--fail-on",
@@ -209,11 +240,25 @@ def _add_common_audit_args(parser: argparse.ArgumentParser) -> None:
             "BPE via optional `tiktoken` extra (`pip install 'mcp-audit-kit[tiktoken]'`)."
         ),
     )
+    parser.add_argument(
+        "--no-live-probe",
+        action="store_true",
+        help="Hard CI safety gate: refuse any live-probing or baseline operation with exit code 2.",
+    )
+    parser.add_argument(
+        "--strict-token-budget",
+        action="store_true",
+        help=(
+            "Fail with exit code 1 if measured total schema tokens exceed --max-total-tokens "
+            "regardless of --fail-on (exits 2 if budget cannot be verified via live probing)."
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="mcp-audit",
+        allow_abbrev=False,
         description=(
             "Security auditor, config linter, and context-token budget profiler for "
             "Model Context Protocol (MCP) servers."
@@ -226,6 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     # scan
     p_scan = subparsers.add_parser(
         "scan",
+        allow_abbrev=False,
         help="Audit MCP config files for secrets, supply-chain risks, broken paths, and optional live probe.",
     )
     _add_common_audit_args(p_scan)
@@ -238,6 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
     # probe
     p_probe = subparsers.add_parser(
         "probe",
+        allow_abbrev=False,
         help="Live-probe MCP servers via JSON-RPC to inspect latency, tool count, token bloat, and poisoning.",
     )
     _add_common_audit_args(p_probe)
@@ -245,6 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     # check (pre-install MCP server X-Ray)
     p_check = subparsers.add_parser(
         "check",
+        allow_abbrev=False,
         help="Pre-install X-Ray for a single MCP command or URL (tokens, capabilities, security, safe snippet).",
     )
     p_check.add_argument(
@@ -364,6 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     # discover
     p_disc = subparsers.add_parser(
         "discover",
+        allow_abbrev=False,
         help="List all discovered MCP configuration files and configured servers.",
     )
     p_disc.add_argument("paths", nargs="*", type=Path, help="Optional files or directories.")
@@ -373,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     # rules
     p_rules = subparsers.add_parser(
         "rules",
+        allow_abbrev=False,
         help="List all built-in audit rules (MA001-MA011, MA101-MA107).",
     )
     p_rules.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
@@ -380,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     # init
     p_init = subparsers.add_parser(
         "init",
+        allow_abbrev=False,
         help="Generate a starter .mcp-audit.toml policy file in the current directory.",
     )
     p_init.add_argument(
@@ -397,6 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
     # fix
     p_fix = subparsers.add_parser(
         "fix",
+        allow_abbrev=False,
         help="Migrate hardcoded env/header secrets to ${ENV_VAR} placeholders (dry-run by default).",
     )
     p_fix.add_argument("paths", nargs="*", type=Path, help="Optional MCP config files or directories.")
@@ -423,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("disable", "Disable one or more MCP servers across discovered client configs."),
         ("enable", "Re-enable one or more disabled MCP servers across discovered client configs."),
     ):
-        p_tog = subparsers.add_parser(verb, help=desc)
+        p_tog = subparsers.add_parser(verb, allow_abbrev=False, help=desc)
         p_tog.add_argument("servers", nargs="+", help="MCP server name(s) to toggle (e.g. excel aws-docs).")
         p_tog.add_argument(
             "--path",
@@ -448,6 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
     # profile (save / list / use / delete / shrink)
     p_prof = subparsers.add_parser(
         "profile",
+        allow_abbrev=False,
         help="Save/switch MCP server presets across clients or shrink servers to fit a token budget.",
     )
     prof_sub = p_prof.add_subparsers(dest="profile_action")
@@ -470,12 +523,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--no-user", action="store_true", help="Skip user-level global configs.")
 
-    p_psave = prof_sub.add_parser("save", help="Save current enabled/disabled MCP servers as a named profile.")
+    p_psave = prof_sub.add_parser("save", allow_abbrev=False, help="Save current enabled/disabled MCP servers as a named profile.")
     p_psave.add_argument("name", help="Profile name (e.g. coding, web-debug, minimal).")
     p_psave.add_argument("-d", "--description", default="", help="Optional description for the profile.")
     _add_profile_common(p_psave)
 
-    p_plist = prof_sub.add_parser("list", help="List saved MCP server profiles.")
+    p_plist = prof_sub.add_parser("list", allow_abbrev=False, help="List saved MCP server profiles.")
     p_plist.add_argument(
         "--file",
         dest="profile_file",
@@ -485,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_plist.add_argument("--format", choices=("table", "json"), default="table", help="Output format.")
 
-    p_puse = prof_sub.add_parser("use", help="Switch discovered client configs to a saved profile.")
+    p_puse = prof_sub.add_parser("use", allow_abbrev=False, help="Switch discovered client configs to a saved profile.")
     p_puse.add_argument("name", help="Saved profile name to activate.")
     _add_profile_common(p_puse)
     p_puse.add_argument(
@@ -504,7 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip creating .bak backup files when writing changes.",
     )
 
-    p_pdel = prof_sub.add_parser("delete", help="Delete a saved profile.")
+    p_pdel = prof_sub.add_parser("delete", allow_abbrev=False, help="Delete a saved profile.")
     p_pdel.add_argument("name", help="Profile name to delete.")
     p_pdel.add_argument(
         "--file",
@@ -516,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pshrink = prof_sub.add_parser(
         "shrink",
+        allow_abbrev=False,
         help="Live-probe active servers and recommend/apply the heaviest disables to fit a token budget.",
     )
     p_pshrink.add_argument(
@@ -614,15 +668,66 @@ def _resolve_policy_workspace(paths: list[Path] | None) -> Path:
     return Path.cwd()
 
 
+def _validate_audit_destinations(
+    args: argparse.Namespace, configs: list[ConfigFile], policy_file: Path | None
+) -> None:
+    protected = [cfg.path for cfg in configs]
+    if policy_file:
+        protected.append(policy_file)
+    if args.baseline:
+        protected.append(args.baseline)
+    for output in (args.output, args.summary_output, args.save_baseline):
+        if output is None:
+            continue
+        for other in protected:
+            if output.resolve() == other.resolve() or (
+                output.exists() and other.exists() and output.samefile(other)
+            ):
+                raise ValueError(f"Audit input and output paths must be distinct: {output}")
+        protected.append(output)
+
+
+def _write_reports(args: argparse.Namespace, rendered: str, summary: str | None) -> None:
+    files = []
+    if args.output:
+        files.append((args.output, (rendered + "\n").encode("utf-8")))
+    if args.summary_output and summary is not None:
+        files.append((args.summary_output, (summary + "\n").encode("utf-8")))
+    commit_files(files)
+    if not args.output:
+        _safe_print(rendered)
+
+
 def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
     effective_probe = run_probe or bool(args.save_baseline) or bool(args.baseline)
+
+    if getattr(args, "no_live_probe", False) and effective_probe:
+        _safe_print(
+            "Error: Refusing live probing / baseline operation because --no-live-probe is set.",
+            stream=sys.stderr,
+        )
+        return 2
+
+    if getattr(args, "strict_token_budget", False) and not effective_probe:
+        _safe_print(
+            "Error: --strict-token-budget requires live probing (`probe` or `scan --probe`).",
+            stream=sys.stderr,
+        )
+        return 2
+
+    if getattr(args, "strict_token_budget", False) and args.dry_run:
+        _safe_print(
+            "Error: --strict-token-budget cannot verify token budgets in --dry-run mode.",
+            stream=sys.stderr,
+        )
+        return 2
 
     baseline_data = None
     if args.baseline:
         try:
             baseline_data = load_baseline(args.baseline)
         except Exception as exc:
-            print(f"Error loading baseline `{args.baseline}`: {exc}", file=sys.stderr)
+            _safe_print(f"Error loading baseline `{args.baseline}`: {exc}", stream=sys.stderr)
             return 2
 
     if args.no_config:
@@ -631,13 +736,18 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         try:
             policy = AuditPolicy.load(_resolve_policy_workspace(args.paths))
         except ValueError as exc:
-            print(f"Error: {exc} (fix the file or pass --no-config)", file=sys.stderr)
+            _safe_print(f"Error: {exc} (fix the file or pass --no-config)", stream=sys.stderr)
             return 2
 
     configs = discover_configs(
         paths=args.paths or None,
         include_user=not args.no_user,
     )
+
+    _validate_audit_destinations(args, configs, policy.source_file)
+    if args.strict_token_budget and any(cfg.parse_error for cfg in configs):
+        _safe_print("Error: Cannot verify --strict-token-budget due to unreadable or invalid configuration.", stream=sys.stderr)
+        return 2
 
     if args.server:
         wanted = set(args.server)
@@ -683,11 +793,7 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
                     f"  - {item['server_name']} ({item['transport']}): {item['target']}  [{item['source_file']}]"
                 )
             out_text = "\n".join(lines)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(out_text + "\n", encoding="utf-8")
-        else:
-            print(out_text)
+        _write_reports(args, out_text, f"Dry run. Planned servers: {len(planned)}.")
         return 0
 
     token_mode = "estimated"
@@ -695,22 +801,22 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         api_key = ""
         tiktoken_enc = None
         if args.exact and args.tokenizer != "estimate":
-            print("Error: --exact and --tokenizer cannot be combined; choose one.", file=sys.stderr)
+            _safe_print("Error: --exact and --tokenizer cannot be combined; choose one.", stream=sys.stderr)
             return 2
         if args.exact:
             api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
             if not api_key:
-                print(
+                _safe_print(
                     "Error: --exact requires ANTHROPIC_API_KEY to be set "
                     "(note: --exact sends probed tool schemas to api.anthropic.com).",
-                    file=sys.stderr,
+                    stream=sys.stderr,
                 )
                 return 2
         elif args.tokenizer != "estimate":
             try:
                 tiktoken_enc = load_tiktoken_encoding(args.tokenizer)
             except RuntimeError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _safe_print(f"Error: {exc}", stream=sys.stderr)
                 return 2
 
         targets = [
@@ -720,6 +826,9 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
             for srv in cfg.servers
             if not srv.disabled and srv.name not in policy.ignore_servers
         ]
+        if args.strict_token_budget and not targets:
+            _safe_print("Error: No enabled servers to measure for --strict-token-budget.", stream=sys.stderr)
+            return 2
         max_workers = max(1, int(args.jobs))
         if len(targets) > 1 and max_workers > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as pool:
@@ -750,7 +859,7 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
                     )
                     p.total_schema_tokens = exact_total
                 except RuntimeError as exc:
-                    print(f"Error counting exact tokens for `{p.server_name}`: {exc}", file=sys.stderr)
+                    _safe_print(f"Error counting exact tokens for `{p.server_name}`: {exc}", stream=sys.stderr)
                     return 2
             token_mode = "anthropic-exact"
         elif tiktoken_enc is not None:
@@ -784,6 +893,14 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         ignored_servers=sorted(policy.ignore_servers),
         token_counting_mode=token_mode,
     )
+    over_budget = args.strict_token_budget and report.total_schema_tokens > policy.max_total_tokens
+    if args.strict_token_budget and not over_budget and any(not p.ok for p in probes):
+        _safe_print(
+            "Error: Cannot verify --strict-token-budget because one or more MCP server probes failed.",
+            stream=sys.stderr,
+        )
+        return 2
+
     color = supports_color(args.no_color) and args.output is None
     rendered = _render_report(
         report,
@@ -793,12 +910,15 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         quiet=args.quiet,
     )
 
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered + "\n", encoding="utf-8")
-    else:
-        print(rendered)
+    summary = None
+    if args.summary_output:
+        summary = rendered if args.format == "markdown" else format_markdown(
+            report, context_window=policy.context_window
+        )
+    _write_reports(args, rendered, summary)
 
+    if over_budget:
+        return 1
     return 1 if report.has_failure(args.fail_on) else 0
 
 
@@ -823,7 +943,7 @@ context_window = 128000
 def _run_fix_command(args: argparse.Namespace) -> int:
     configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
     if not configs:
-        print("No MCP configuration files found.")
+        _safe_print("No MCP configuration files found.")
         return 0
 
     server_filter = set(args.server) if args.server else None
@@ -833,20 +953,20 @@ def _run_fix_command(args: argparse.Namespace) -> int:
     skipped = [p for p in patches if p.skipped_reason]
 
     for sp in skipped:
-        print(f"Skipped {sp.path}: {sp.skipped_reason}", file=sys.stderr)
+        _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
 
     if not actionable:
-        print("No hardcoded env/header secrets requiring migration were found.")
+        _safe_print("No hardcoded env/header secrets requiring migration were found.")
         return 0
 
     env_reminders: list[tuple[str, str, Path]] = []
     for patch in actionable:
         if patch.had_comments:
-            print(f"Warning: {patch.path} contains JSONC comments that will be stripped when applying.", file=sys.stderr)
+            _safe_print(f"Warning: {patch.path} contains JSONC comments that will be stripped when applying.", stream=sys.stderr)
         diff = patch.unified_diff()
         if diff:
-            print(diff)
-            print("")
+            _safe_print(diff)
+            _safe_print("")
         for ch in patch.changes:
             if ch.env_var:
                 env_reminders.append((ch.env_var, ch.server_name, patch.path))
@@ -855,25 +975,25 @@ def _run_fix_command(args: argparse.Namespace) -> int:
         written = apply_patches(actionable, backup=not args.no_backup)
         for path, bak in written:
             bak_note = f" (backup: {bak.name})" if bak else ""
-            print(f"Updated {path}{bak_note}")
+            _safe_print(f"Updated {path}{bak_note}")
     else:
-        print(f"Dry run: {sum(len(p.changes) for p in actionable)} secret(s) across {len(actionable)} file(s) would be migrated.")
-        print("Re-run with --apply to write changes (creates .bak backups by default).")
+        _safe_print(f"Dry run: {sum(len(p.changes) for p in actionable)} secret(s) across {len(actionable)} file(s) would be migrated.")
+        _safe_print("Re-run with --apply to write changes (creates .bak backups by default).")
 
     if env_reminders:
-        print("\nSet these environment variables before restarting your MCP client:")
+        _safe_print("\nSet these environment variables before restarting your MCP client:")
         seen_vars: set[str] = set()
         for var, srv, path in env_reminders:
             if var not in seen_vars:
                 seen_vars.add(var)
-                print(f'  export {var}="..."  # server={srv} ({path.name})')
+                _safe_print(f'  export {var}="..."  # server={srv} ({path.name})')
     return 0
 
 
 def _run_toggle_command(args: argparse.Namespace, *, disable: bool) -> int:
     configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
     if not configs:
-        print("No MCP configuration files found.", file=sys.stderr)
+        _safe_print("No MCP configuration files found.", stream=sys.stderr)
         return 1
 
     patches = plan_server_toggle(configs, args.servers, disable=disable)
@@ -881,29 +1001,29 @@ def _run_toggle_command(args: argparse.Namespace, *, disable: bool) -> int:
     skipped = [p for p in patches if p.skipped_reason]
 
     for sp in skipped:
-        print(f"Skipped {sp.path}: {sp.skipped_reason}", file=sys.stderr)
+        _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
 
     if not actionable:
         discovered = sorted({s.name for c in configs for s in c.servers})
         verb = "disable" if disable else "enable"
-        print(f"No matching server changes needed to {verb} {', '.join(args.servers)}.")
+        _safe_print(f"No matching server changes needed to {verb} {', '.join(args.servers)}.")
         if discovered:
-            print(f"Discovered servers: {', '.join(discovered)}")
+            _safe_print(f"Discovered servers: {', '.join(discovered)}")
         return 0 if any(s in discovered for s in args.servers) else 1
 
     verb_past = "Disabled" if disable else "Enabled"
     if args.dry_run:
         for patch in actionable:
-            print(patch.unified_diff())
-            print("")
-        print(f"Dry run: would update {len(actionable)} file(s).")
+            _safe_print(patch.unified_diff())
+            _safe_print("")
+        _safe_print(f"Dry run: would update {len(actionable)} file(s).")
         return 0
 
     written = apply_patches(actionable, backup=not args.no_backup)
     for (patch, (path, bak)) in zip(actionable, written, strict=True):
         names = ", ".join(c.server_name for c in patch.changes)
         bak_note = f" (backup: {bak.name})" if bak else ""
-        print(f"{verb_past} [{names}] in {path}{bak_note}")
+        _safe_print(f"{verb_past} [{names}] in {path}{bak_note}")
     return 0
 
 
@@ -987,34 +1107,34 @@ def _run_check_command(args: argparse.Namespace) -> int:
     if target and target[0] == "--":
         target = target[1:]
     if not target:
-        print(
+        _safe_print(
             "Error: `mcp-audit check` requires a server command or HTTP URL "
             "(e.g. `mcp-audit check npx -y @playwright/mcp` or `mcp-audit check https://example.com/mcp`).",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 2
 
     env_map: dict[str, str] = {}
     for item in args.env:
         if "=" not in item:
-            print("Error: --env entries must use KEY=VALUE format.", file=sys.stderr)
+            _safe_print("Error: --env entries must use KEY=VALUE format.", stream=sys.stderr)
             return 2
         k, v = item.split("=", 1)
         k = k.strip()
         if not k:
-            print("Error: --env variable name cannot be empty.", file=sys.stderr)
+            _safe_print("Error: --env variable name cannot be empty.", stream=sys.stderr)
             return 2
         env_map[k] = v
 
     headers_map: dict[str, str] = {}
     for item in args.header:
         if ":" not in item:
-            print("Error: --header entries must use 'Key: Value' format.", file=sys.stderr)
+            _safe_print("Error: --header entries must use 'Key: Value' format.", stream=sys.stderr)
             return 2
         k, v = item.split(":", 1)
         k = k.strip()
         if not k:
-            print("Error: --header name cannot be empty.", file=sys.stderr)
+            _safe_print("Error: --header name cannot be empty.", stream=sys.stderr)
             return 2
         headers_map[k] = v.strip()
 
@@ -1057,30 +1177,33 @@ def _run_check_command(args: argparse.Namespace) -> int:
     token_mode = "estimated"
     if not args.dry_run:
         if args.exact and args.tokenizer != "estimate":
-            print("Error: --exact and --tokenizer cannot be combined; choose one.", file=sys.stderr)
+            _safe_print("Error: --exact and --tokenizer cannot be combined; choose one.", stream=sys.stderr)
             return 2
         if args.exact:
             api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
             if not api_key:
-                print(
+                _safe_print(
                     "Error: --exact requires ANTHROPIC_API_KEY to be set "
                     "(note: --exact sends probed tool schemas to api.anthropic.com).",
-                    file=sys.stderr,
+                    stream=sys.stderr,
                 )
                 return 2
         elif args.tokenizer != "estimate":
             try:
                 tiktoken_enc = load_tiktoken_encoding(args.tokenizer)
             except RuntimeError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _safe_print(f"Error: {exc}", stream=sys.stderr)
                 return 2
 
+    known_secrets = collect_server_known_secrets(server)
     raw_findings = run_static_audit([cfg], policy=policy, apply_ignores=False)
     probe: ProbeResult | None = None
     capabilities = None
 
     if not args.dry_run:
         probe = probe_server(server, timeout=args.timeout, inherit_env=args.inherit_env)
+        if probe.error:
+            probe.error = redact_known_secrets(probe.error, known_secrets)
         if probe.ok and probe.tools:
             if args.exact:
                 try:
@@ -1093,7 +1216,7 @@ def _run_check_command(args: argparse.Namespace) -> int:
                     probe.total_schema_tokens = exact_total
                     token_mode = "anthropic-exact"
                 except RuntimeError as exc:
-                    print(f"Error counting exact tokens: {exc}", file=sys.stderr)
+                    _safe_print(f"Error counting exact tokens: {exc}", stream=sys.stderr)
                     return 2
             elif tiktoken_enc is not None:
                 srv_total, per_tool = count_tiktoken_tool_tokens(probe.tools, encoding_obj=tiktoken_enc)
@@ -1116,6 +1239,7 @@ def _run_check_command(args: argparse.Namespace) -> int:
             context_window=policy.context_window,
             token_counting_mode=token_mode,
             dry_run=args.dry_run,
+            known_secrets=known_secrets,
         )
     elif args.format == "markdown":
         rendered = format_check_markdown(
@@ -1127,6 +1251,7 @@ def _run_check_command(args: argparse.Namespace) -> int:
             token_counting_mode=token_mode,
             top_n=args.top,
             dry_run=args.dry_run,
+            known_secrets=known_secrets,
         )
     else:
         rendered = format_check_table(
@@ -1139,13 +1264,14 @@ def _run_check_command(args: argparse.Namespace) -> int:
             token_counting_mode=token_mode,
             top_n=args.top,
             dry_run=args.dry_run,
+            known_secrets=known_secrets,
         )
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
     else:
-        print(rendered)
+        _safe_print(rendered)
 
     report = AuditReport(configs=[cfg], findings=findings, probes=[probe] if probe else [])
     return 1 if report.has_failure(args.fail_on) else 0
@@ -1154,9 +1280,9 @@ def _run_check_command(args: argparse.Namespace) -> int:
 def _run_profile_command(args: argparse.Namespace) -> int:
     action = getattr(args, "profile_action", None)
     if not action:
-        print(
+        _safe_print(
             "Usage: mcp-audit profile {save|list|use|delete|shrink} ... (run `mcp-audit profile -h` for help)",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 2
 
@@ -1166,10 +1292,10 @@ def _run_profile_command(args: argparse.Namespace) -> int:
         try:
             profiles = load_profiles(store_path)
         except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
             return 2
         if args.format == "json":
-            print(
+            _safe_print(
                 json.dumps(
                     {
                         "profiles_file": str(store_path),
@@ -1181,29 +1307,30 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             )
             return 0
         if not profiles:
-            print(f"No saved profiles found in {store_path}.")
-            print("Create one with: mcp-audit profile save <name>")
+            _safe_print(f"No saved profiles found in {store_path}.")
+            _safe_print("Create one with: mcp-audit profile save <name>")
             return 0
-        print(f"Saved MCP Profiles ({len(profiles)}) — {store_path}\n")
+        _safe_print(f"Saved MCP Profiles ({len(profiles)}) — {store_path}\n")
         for name, entry in profiles.items():
             desc = f" — {entry.description}" if entry.description else ""
-            print(f"  {name}{desc}")
-            print(f"    enabled ({len(entry.enabled)}):  {', '.join(entry.enabled) or '(none)'}")
-            print(f"    disabled ({len(entry.disabled)}): {', '.join(entry.disabled) or '(none)'}")
+            _safe_print(f"  {name}{desc}")
+            _safe_print(f"    enabled ({len(entry.enabled)}):  {', '.join(entry.enabled) or '(none)'}")
+            _safe_print(f"    disabled ({len(entry.disabled)}): {', '.join(entry.disabled) or '(none)'}")
         return 0
 
     if action == "delete":
         try:
+            target_name = validate_profile_name(args.name)
             profiles = load_profiles(store_path)
         except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
             return 2
-        if args.name not in profiles:
-            print(f"Profile `{args.name}` not found in {store_path}.", file=sys.stderr)
+        if target_name not in profiles:
+            _safe_print(f"Profile `{target_name}` not found in {store_path}.", stream=sys.stderr)
             return 1
-        del profiles[args.name]
+        del profiles[target_name]
         save_profiles(store_path, profiles)
-        print(f"Deleted profile `{args.name}` from {store_path}")
+        _safe_print(f"Deleted profile `{target_name}` from {store_path}")
         return 0
 
     if action == "save":
@@ -1211,66 +1338,81 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             valid_name = validate_profile_name(args.name)
             profiles = load_profiles(store_path)
         except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
             return 2
         configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
         if not configs:
-            print("No MCP configuration files found.", file=sys.stderr)
+            _safe_print("No MCP configuration files found.", stream=sys.stderr)
             return 1
-        entry = capture_profile_state(configs, valid_name, description=args.description)
-        profiles[valid_name] = entry
-        save_profiles(store_path, profiles)
-        print(
+        try:
+            validate_profiles_store_path(store_path, configs)
+            entry = capture_profile_state(configs, valid_name, description=args.description)
+            profiles[valid_name] = entry
+            save_profiles(store_path, profiles)
+        except (ValueError, OSError) as exc:
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
+            return 2
+        _safe_print(
             f"Saved profile `{valid_name}` to {store_path} "
-            f"(enabled: {len(entry.enabled)}, disabled: {len(entry.disabled)})"
+            f"(entries: {len(entry.entries)}, enabled: {len(entry.enabled)}, disabled: {len(entry.disabled)})"
         )
         return 0
 
     if action == "use":
         try:
+            target_name = validate_profile_name(args.name)
             profiles = load_profiles(store_path)
         except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
             return 2
-        if args.name not in profiles:
+        if target_name not in profiles:
             available = ", ".join(sorted(profiles)) or "(none)"
-            print(
-                f"Profile `{args.name}` not found in {store_path}. Available: {available}",
-                file=sys.stderr,
+            _safe_print(
+                f"Profile `{target_name}` not found in {store_path}. Available: {available}",
+                stream=sys.stderr,
             )
             return 1
         configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
         if not configs:
-            print("No MCP configuration files found.", file=sys.stderr)
+            _safe_print("No MCP configuration files found.", stream=sys.stderr)
             return 1
 
-        patches = plan_profile_apply(configs, profiles[args.name], strict=bool(args.strict))
+        try:
+            patches = plan_profile_apply(configs, profiles[target_name], strict=bool(args.strict))
+        except ValueError as exc:
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
+            return 2
+
         actionable = [p for p in patches if p.changes and not p.skipped_reason]
         skipped = [p for p in patches if p.skipped_reason]
         for sp in skipped:
-            print(f"Skipped {sp.path}: {sp.skipped_reason}", file=sys.stderr)
+            _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
 
         if not actionable:
-            print(f"Configs already match profile `{args.name}` (no changes needed).")
+            _safe_print(f"Configs already match profile `{target_name}` (no changes needed).")
             return 0
 
         if args.dry_run:
             for patch in actionable:
-                print(patch.unified_diff())
-                print("")
-            print(f"Dry run: applying profile `{args.name}` would update {len(actionable)} file(s).")
+                _safe_print(patch.unified_diff())
+                _safe_print("")
+            _safe_print(f"Dry run: applying profile `{target_name}` would update {len(actionable)} file(s).")
             return 0
 
-        written = apply_patches(actionable, backup=not args.no_backup)
+        try:
+            written = apply_patches(actionable, backup=not args.no_backup)
+        except OSError as exc:
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
+            return 2
         for patch, (path, bak) in zip(actionable, written, strict=True):
             summary = ", ".join(f"{c.server_name}->{c.new_value}" for c in patch.changes)
             bak_note = f" (backup: {bak.name})" if bak else ""
-            print(f"Applied profile `{args.name}` to {path}: [{summary}]{bak_note}")
+            _safe_print(f"Applied profile `{target_name}` to {path}: [{summary}]{bak_note}")
         return 0
 
     if action == "shrink":
         if args.budget < 0:
-            print("Error: --budget must be a non-negative integer.", file=sys.stderr)
+            _safe_print("Error: --budget must be a non-negative integer.", stream=sys.stderr)
             return 2
 
         tiktoken_enc = None
@@ -1278,20 +1420,33 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             try:
                 tiktoken_enc = load_tiktoken_encoding(args.tokenizer)
             except RuntimeError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _safe_print(f"Error: {exc}", stream=sys.stderr)
                 return 2
 
+        save_as_name: str | None = None
+        existing_profiles: dict[str, ProfileEntry] | None = None
         if args.save_as:
             try:
-                validate_profile_name(args.save_as)
+                save_as_name = validate_profile_name(args.save_as)
+                existing_profiles = load_profiles(store_path)
             except ValueError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _safe_print(f"Error: {exc}", stream=sys.stderr)
                 return 2
 
         configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
         if not configs:
-            print("No MCP configuration files found.", file=sys.stderr)
+            _safe_print("No MCP configuration files found.", stream=sys.stderr)
             return 1
+
+        if any(cfg.parse_error for cfg in configs):
+            _safe_print("Error: Cannot plan a budget with unreadable or invalid configuration.", stream=sys.stderr)
+            return 2
+        if save_as_name is not None:
+            try:
+                validate_profiles_store_path(store_path, configs)
+            except ValueError as exc:
+                _safe_print(f"Error: {exc}", stream=sys.stderr)
+                return 2
 
         targets = [
             srv
@@ -1301,7 +1456,7 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             if not srv.disabled
         ]
         if not targets:
-            print("No enabled MCP servers to probe.")
+            _safe_print("No enabled MCP servers to probe.")
             return 0
 
         max_workers = max(1, int(args.jobs))
@@ -1327,54 +1482,43 @@ def _run_profile_command(args: argparse.Namespace) -> int:
                         tool.estimated_tokens = tok
                     p.total_schema_tokens = srv_total
 
+        keep = {name.strip() for name in args.keep if name.strip()}
+        # Per-project displays include a suffix. Also honor the exact underlying server key.
+        pinned = {i for i, srv in enumerate(targets) if srv.raw_key.strip() in keep}
         plan = compute_budget_shrink(
-            probes,
-            budget_tokens=args.budget,
-            keep_servers=set(args.keep),
+            probes, budget_tokens=args.budget, keep_servers=keep, pinned_indices=pinned
         )
-        disable_names = [n for n, _ in plan.to_disable]
-        patches = plan_server_toggle(configs, disable_names, disable=True) if disable_names else []
-        actionable = [p for p in patches if p.changes and not p.skipped_reason]
+        selected = {
+            (targets[i].source_file.resolve(), targets[i].container_id, targets[i].raw_key)
+            for i in plan.disable_indices
+        }
+        patches = plan_scoped_server_states(configs, dict.fromkeys(selected, True))
+        if any(p.skipped_reason for p in patches) or sum(len(p.changes) for p in patches) != len(selected):
+            _safe_print("Error: Cannot apply the exact shrink plan. Check the selected configurations.", stream=sys.stderr)
+            return 2
+        actionable = patches
 
-        applied_files: list[str] = []
-        if args.apply and actionable:
-            written = apply_patches(actionable, backup=not args.no_backup)
-            applied_files = [str(path) for path, _ in written]
+        profile_store = None
+        if save_as_name is not None and existing_profiles is not None:
+            existing_profiles[save_as_name] = capture_profile_state(
+                configs, save_as_name, disable=selected,
+                description=f"Shrink plan for a budget of {args.budget:,} tokens",
+            )
+            profile_store = (store_path, encode_profiles(store_path, existing_profiles))
 
-        if args.save_as:
-            try:
-                profiles = load_profiles(store_path)
-            except ValueError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 2
-            kept_names = sorted({n for n, _ in plan.kept})
-            disabled_all = sorted(
-                {n for n, _ in plan.to_disable}
-                | {
-                    s.name.split(" (", 1)[0]
-                    for c in configs
-                    if not c.parse_error
-                    for s in c.servers
-                    if s.disabled
-                }
-            )
-            profiles[args.save_as] = ProfileEntry(
-                name=args.save_as,
-                enabled=kept_names,
-                disabled=[d for d in disabled_all if d not in kept_names],
-                description=f"Auto-shrunk to <= {args.budget:,} tokens",
-                updated_at=capture_profile_state(configs, args.save_as).updated_at,
-            )
-            save_profiles(store_path, profiles)
+        written = apply_patches(
+            actionable if args.apply else [], backup=not args.no_backup, profile_store=profile_store
+        )
+        applied_files = [str(path) for path, _ in written]
 
         if args.format == "json":
-            print(
+            _safe_print(
                 json.dumps(
                     {
                         **plan.to_dict(),
                         "applied": bool(args.apply),
                         "updated_files": applied_files,
-                        "saved_profile": args.save_as,
+                        "saved_profile": save_as_name,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -1383,45 +1527,56 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             return 0 if plan.budget_met else 1
 
         prefix = "" if tiktoken_enc is not None else "~"
-        print(
+        _safe_print(
             f"Token Budget Shrink Plan (target: <= {args.budget:,} tokens)\n"
             f"  Current active overhead:   {prefix}{plan.current_tokens:,} tokens\n"
             f"  Projected after disables:  {prefix}{plan.projected_tokens:,} tokens "
             f"(saves {prefix}{plan.saved_tokens:,}t)"
         )
+        if plan.failed_probes:
+            _safe_print(
+                f"  Failed probes (unmeasured): {', '.join(plan.failed_probes)}",
+                stream=sys.stderr,
+            )
+        if plan.uneditable_servers:
+            _safe_print(
+                f"  Uneditable servers (e.g. TOML): {', '.join(plan.uneditable_servers)}",
+                stream=sys.stderr,
+            )
         if not plan.to_disable:
             if plan.budget_met:
-                print("  Status: Already within budget (no servers need to be disabled).")
+                _safe_print("  Status: Already within budget (no servers need to be disabled).")
             else:
-                print("  Status: Budget cannot be met without disabling pinned --keep servers.")
+                _safe_print("  Status: Budget cannot be met (check failed probes, uneditable TOML configs, or --keep servers).")
             return 0 if plan.budget_met else 1
 
-        print("\n  Recommended to disable:")
+        _safe_print("\n  Recommended to disable:")
         for name, tok in plan.to_disable:
-            print(f"    - {name:<22} (-{prefix}{tok:,}t)")
+            _safe_print(f"    - {name:<22} (-{prefix}{tok:,}t)")
         if plan.kept:
-            print("\n  Kept active:")
+            _safe_print("\n  Kept active:")
             for name, tok in plan.kept:
                 pin = " [pinned]" if name in plan.pinned_kept else ""
-                print(f"    + {name:<22} ({prefix}{tok:,}t){pin}")
+                _safe_print(f"    + {name:<22} ({prefix}{tok:,}t){pin}")
 
         if args.apply:
             for p_str in applied_files:
-                print(f"\nUpdated {p_str}")
+                _safe_print(f"\nUpdated {p_str}")
         else:
             for patch in actionable:
                 diff = patch.unified_diff()
                 if diff:
-                    print("\n" + diff)
-            print("\nDry run: re-run with --apply to disable the recommended server(s) (creates .bak backups).")
+                    _safe_print("\n" + diff)
+            _safe_print("\nDry run: re-run with --apply to disable the recommended server(s) (creates .bak backups).")
 
-        if args.save_as:
-            print(f"Saved shrunk profile `{args.save_as}` to {store_path}")
+        if save_as_name:
+            _safe_print(f"Saved shrunk profile `{save_as_name}` to {store_path}")
         if not plan.budget_met:
-            print(
-                f"Warning: Projected total ({plan.projected_tokens:,}t) still exceeds budget ({args.budget:,}t) "
-                "due to pinned --keep servers.",
-                file=sys.stderr,
+            _safe_print(
+                f"Warning: Budget ({args.budget:,}t) not confirmed met "
+                f"(projected={plan.projected_tokens:,}t, failed={len(plan.failed_probes)}, "
+                f"uneditable={len(plan.uneditable_servers)}).",
+                stream=sys.stderr,
             )
             return 1
         return 0
@@ -1455,19 +1610,27 @@ def main(argv: list[str] | None = None) -> int:
         raw_argv = ["scan", *raw_argv]
 
     args = parser.parse_args(raw_argv)
+    try:
+        return _dispatch(args)
+    except (OSError, ValueError) as exc:
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
+        return 2
+
+
+def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "rules":
-        print(format_rules(color=supports_color(args.no_color)))
+        _safe_print(format_rules(color=supports_color(args.no_color)))
         return 0
 
     if args.command == "init":
         target: Path = args.path
         if target.exists() and not args.force:
-            print(f"Policy file already exists: {target} (use --force to overwrite)", file=sys.stderr)
+            _safe_print(f"Policy file already exists: {target} (use --force to overwrite)", stream=sys.stderr)
             return 1
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(DEFAULT_POLICY_TEMPLATE, encoding="utf-8")
-        print(f"Created {target}")
+        _safe_print(f"Created {target}")
         return 0
 
     if args.command == "discover":
@@ -1475,7 +1638,7 @@ def main(argv: list[str] | None = None) -> int:
             paths=args.paths or None,
             include_user=not args.no_user,
         )
-        print(format_discovery(configs, color=supports_color(args.no_color)))
+        _safe_print(format_discovery(configs, color=supports_color(args.no_color)))
         return 0
 
     if args.command == "fix":
@@ -1499,5 +1662,5 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "scan":
         return _run_audit_command(args, run_probe=bool(args.probe))
 
-    parser.print_help()
+    build_parser().print_help()
     return 0

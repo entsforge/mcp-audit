@@ -69,6 +69,9 @@ class ServerConfig:
     cwd: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
+    container_id: str = ""
+    raw_key: str = ""
+
     @property
     def target_summary(self) -> str:
         if self.transport == "stdio" and self.command:

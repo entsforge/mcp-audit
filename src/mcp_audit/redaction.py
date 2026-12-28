@@ -7,17 +7,18 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # High-confidence provider token prefixes and patterns
+# Use (?<![A-Za-z0-9]) instead of \b before prefixes so tokens after `_` (e.g. `cfg_ghp_...`) are also caught.
 SECRET_VALUE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("OpenAI API key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
-    ("Anthropic API key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("AWS Access Key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
-    ("GitLab PAT", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
-    ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
-    ("Stripe secret key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+    ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])")),
+    ("Anthropic API key", re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])")),
+    ("GitHub token", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])")),
+    ("GitHub fine-grained PAT", re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9])")),
+    ("Google API key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9])")),
+    ("AWS Access Key ID", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("Slack token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])")),
+    ("GitLab PAT", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])")),
+    ("HuggingFace token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9])")),
+    ("Stripe secret key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("Credentialed URL", re.compile(r"\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@")),
 ]
@@ -385,3 +386,49 @@ def redact_args(args: list[str]) -> list[str]:
         i += 1
 
     return result
+
+
+def redact_known_secrets(text: str, known_secrets: list[str] | set[str] | tuple[str, ...] | None) -> str:
+    """Scrub explicit caller-supplied opaque secret values (e.g. --env / --header) from text."""
+    if not text:
+        return text
+    cleaned = redact_text(text)
+    if not known_secrets:
+        return cleaned
+    # Replace longest literals first so substrings cannot leave fragments behind
+    candidates = sorted({s for s in known_secrets if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True)
+    for secret in candidates:
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, redact_secret(secret))
+    return cleaned
+
+
+def collect_server_known_secrets(server: Any) -> list[str]:
+    """Collect literal secret values supplied on a ServerConfig (`env`, `headers`, URL password)."""
+    secrets: list[str] = []
+    for k, v in (getattr(server, "env", None) or {}).items():
+        if not isinstance(v, str):
+            continue
+        s = v.strip()
+        if len(s) >= 4 and not _is_env_placeholder_like(s) and (is_sensitive_key_name(k) or redact_text(s) != s):
+            secrets.append(s)
+    for k, v in (getattr(server, "headers", None) or {}).items():
+        if not isinstance(v, str):
+            continue
+        s = v.strip()
+        if len(s) >= 4 and not _is_env_placeholder_like(s) and (is_sensitive_key_name(k) or redact_text(s) != s):
+            secrets.append(s)
+            m = _AUTH_SCHEME_RE.match(s)
+            if m:
+                cred = m.group(3).strip()
+                if len(cred) >= 4 and not _is_env_placeholder_like(cred):
+                    secrets.append(cred)
+    url = getattr(server, "url", None)
+    if isinstance(url, str) and "://" in url:
+        try:
+            parts = urlsplit(url)
+            if parts.password and len(parts.password) >= 4:
+                secrets.append(parts.password)
+        except ValueError:
+            pass
+    return secrets
