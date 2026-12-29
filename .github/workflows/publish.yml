@@ -34,3 +34,174 @@ jobs:
           path: dist/
       - name: Publish to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  verify-published:
+    needs: [pypi-publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Read version and verify release tag & action default match
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+          pkg_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          action_txt = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          m = re.search(r"^\s*version:\s*\n(?:[^\n]*\n)*?\s*default:\s*'([^']+)'", action_txt, flags=re.MULTILINE)
+          assert m, "Could not parse inputs.version.default from action.yml"
+          action_ver = m.group(1)
+          assert pkg_ver == action_ver, f"pyproject.toml ({pkg_ver}) != action.yml default ({action_ver})"
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              assert ref_name == f"v{pkg_ver}", f"Tag ({ref_name}) != v{pkg_ver}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={pkg_ver}\n")
+          print(f"Verified version alignment: {pkg_ver}")
+          PY
+
+      - name: Wait for PyPI wheel propagation and verify published wheel in isolated env
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$(mktemp -d)"
+          VENV_DIR="$(mktemp -d)/venv"
+          trap 'rm -rf -- "$CACHE_DIR" "$VENV_DIR"' EXIT
+
+          # Retry PyPI index propagation up to 5 times (15s interval)
+          READY=0
+          for attempt in 1 2 3 4 5; do
+            if python3 - "$PKG_VER" <<'PY'
+          import json, sys, urllib.request
+          ver = sys.argv[1]
+          data = json.loads(urllib.request.urlopen(f"https://pypi.org/pypi/mcp-audit-kit/{ver}/json", timeout=15).read())
+          wheels = [u for u in data.get("urls", []) if u.get("packagetype") == "bdist_wheel"]
+          sys.exit(0 if wheels else 1)
+          PY
+            then
+              READY=1
+              break
+            fi
+            echo "Waiting for PyPI wheel mcp-audit-kit==${PKG_VER} (attempt ${attempt}/5)..."
+            sleep 15
+          done
+          if [[ "$READY" != "1" ]]; then
+            echo "::error::Published wheel mcp-audit-kit==${PKG_VER} was not visible on PyPI after 5 attempts."
+            exit 1
+          fi
+
+          uv venv "$VENV_DIR"
+          uv pip install --python "$VENV_DIR/bin/python" --cache-dir "$CACHE_DIR" --no-cache --only-binary :all: "mcp-audit-kit==${PKG_VER}"
+
+          ACTUAL_VER="$("$VENV_DIR/bin/mcp-audit" --version)"
+          if [[ "$ACTUAL_VER" != "mcp-audit ${PKG_VER}" ]]; then
+            echo "::error::Expected 'mcp-audit ${PKG_VER}', got '${ACTUAL_VER}'"
+            exit 1
+          fi
+
+          # Verify filtered JSON report and --summary-output match (1 selected server out of 2)
+          python3 - <<'PY'
+          import json, pathlib
+          pathlib.Path("verify_pair.mcp.json").write_text(
+              json.dumps(
+                  {
+                      "mcpServers": {
+                          "srv-alpha": {"command": "uvx", "args": ["alpha-pkg"]},
+                          "srv-beta": {"command": "uvx", "args": ["beta-pkg"]},
+                      }
+                  },
+                  indent=2,
+              ),
+              encoding="utf-8",
+          )
+          PY
+
+          "$VENV_DIR/bin/mcp-audit" scan --no-user --no-config --no-live-probe --server srv-alpha --format json --output verify_out.json --summary-output verify_summary.md --fail-on none -- verify_pair.mcp.json
+          python3 - <<'PY'
+          import json, pathlib
+          report = json.loads(pathlib.Path("verify_out.json").read_text(encoding="utf-8"))
+          summary = pathlib.Path("verify_summary.md").read_text(encoding="utf-8")
+          assert report["summary"]["servers"] == 1, report["summary"]
+          assert any(f["server_name"] == "srv-alpha" for f in report["findings"]), report["findings"]
+          assert "srv-beta" not in json.dumps(report)
+          assert "**Servers:** 1" in summary, summary
+          assert "srv-alpha" in summary, summary
+          assert "srv-beta" not in summary, summary
+          print("Published wheel JSON and --summary-output verified.")
+          PY
+
+      - name: "Verify default Action (uses: ./ without version override) runs published wheel"
+        id: default_action
+        uses: ./
+        with:
+          path: verify_pair.mcp.json
+          format: json
+          output: action_out.json
+          fail-on: none
+          extra-args: '--server srv-alpha'
+
+      - name: Assert default Action report matches selected server
+        run: |
+          if [[ "${{ steps.default_action.outputs.exit-code }}" != "0" || "${{ steps.default_action.outputs.report-file }}" != "action_out.json" ]]; then
+            echo "::error::Unexpected default Action outputs"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, pathlib
+          data = json.loads(pathlib.Path("action_out.json").read_text(encoding="utf-8"))
+          assert data["summary"]["servers"] == 1
+          assert "srv-beta" not in json.dumps(data)
+          PY
+
+      - name: Prepare local sentinel mock server for unauthorized probe tests
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          marker = pathlib.Path("publish_probe_marker.txt")
+          script = pathlib.Path("publish_mock_probe.py")
+          script.write_text(
+              f"import pathlib; pathlib.Path({str(marker)!r}).write_text('started', encoding='utf-8')\n",
+              encoding="utf-8",
+          )
+          pathlib.Path("publish_mock.mcp.json").write_text(
+              json.dumps({"mcpServers": {"sentinel": {"command": sys.executable, "args": [str(script)]}}}),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Verify default Action blocks command=probe without allow-probe
+        id: pub_blocked_cmd
+        continue-on-error: true
+        uses: ./
+        with:
+          command: probe
+          path: publish_mock.mcp.json
+
+      - name: Verify default Action blocks extra-args --probe without allow-probe
+        id: pub_blocked_flag
+        continue-on-error: true
+        uses: ./
+        with:
+          path: publish_mock.mcp.json
+          extra-args: '--probe'
+
+      - name: Assert unauthorized probes blocked with exit-code=2, empty report, and 0 server starts
+        run: |
+          for pair in \
+            "${{ steps.pub_blocked_cmd.outcome }}:${{ steps.pub_blocked_cmd.outputs.exit-code }}:${{ steps.pub_blocked_cmd.outputs.report-file }}" \
+            "${{ steps.pub_blocked_flag.outcome }}:${{ steps.pub_blocked_flag.outputs.exit-code }}:${{ steps.pub_blocked_flag.outputs.report-file }}"; do
+            if [[ "$pair" != "failure:2:" ]]; then
+              echo "::error::Expected failure:2:, got '$pair'"
+              exit 1
+            fi
+          done
+          if [[ -e publish_probe_marker.txt ]]; then
+            echo "::error::Unauthorized probe started local mock server!"
+            exit 1
+          fi

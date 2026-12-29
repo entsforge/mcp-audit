@@ -1,11 +1,30 @@
 # Changelog
 
-[English](#070---2026-12-28) | [한국어](#한국어-변경-이력)
+[English](#071---2026-12-29) | [한국어](#한국어-변경-이력)
 
 All notable changes to `mcp-audit` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.7.1] - 2026-12-29
+
+### Behavior Changes & Fixes
+- **Atomic TOML & Malformed-Entry Rejection (`fixer.py`, `profiles.py`, `cli.py`)**:
+  - **Breaking behavior change for mixed JSON + TOML edits:** `fix`, `disable`, `enable`, and `profile use` now evaluate all selected files before writing and abort with **exit code `2` and 0 files changed** whenever any required edit targets an unsupported TOML file or corrupted non-object server entry (`null` / malformed list slot). Unrelated or already-matching TOML files no longer block supported JSON edits.
+  - Resolved legacy v1 profile references to exact `(file, container, raw_key)` targets before expanding `--strict` (missing targets exit `1`, ambiguous matches exit `2`), prioritized exact `raw_key` matches over display aliases/trimmed names across bulk toggles, and avoided rewriting files or creating backups when effective states already match.
+- **Complete Backup Visibility & Residual-Secret Protection (`fixer.py`, `cli.py`, `profiles.py`)**:
+  - All five write commands (`fix --apply`, `disable`, `enable`, `profile use`, `profile shrink --apply`) now warn on stderr before creating backups, print full redacted paths and `created`/`updated`/`preserved` states for **both** `.bak` and `.orig.bak`, and emit JSONC comment-loss warnings consistently when writing JSONC files.
+  - Default `scan` warns on stderr if exact adjacent `.bak`/`.orig.bak` regular files exist next to scanned JSON configs (without opening them or altering JSON/SARIF/exit codes).
+  - Blocked `--output`, `--summary-output`, `--save-baseline`, and profile `--file` from overwriting selected configs or their sibling `.bak`/`.orig.bak` backups (exit `2`, including hardlinks/aliases).
+- **Per-Field HTTP Header Auditing & Expanded Secret Redaction (`discovery.py`, `rules.py`, `fixer.py`, `cli.py`)**:
+  - Inspected `headers`, `httpHeaders`, and Codex `http_headers` independently across `MA001`/`MA008`/`MA010` and TOML edit detection so an earlier hardcoded secret cannot be masked by a later `${VAR}` field, and added in-place `fix` support for JSON `httpHeaders` and Zed nested `command.env`.
+  - Redacted secrets and escaped control characters across all profile, `fix`, toggle, `shrink`, and `probe --dry-run` outputs (with JSON key-collision handling and `ascii:backslashreplace`-safe JSON serialization).
+- **Clear `profile shrink` Reporting & Documentation Alignment (`cli.py`, `README.md`, `README.ko.md`)**:
+  - Separated live probing, config apply (`--apply`), and profile save (`--save-as`) reporting across all flag combinations (fixing the within-budget early-return omission, empty `--save-as=` rejection before probing, 0-target handling, and adding `saved_profile_path` to JSON output).
+  - Refreshed English & Korean READMEs with a 3-line zero-execution `uvx mcp-audit-kit` Quick Start, explicit trusted-server live-command warnings, 3-column client capability matrix (correcting Codex auto-edit status), backup management guide, and exit-code contract.
+- **CI & Release Verification (`action.yml`, `ci.yml`, `publish.yml`, `pyproject.toml`)**:
+  - Wrote `exit-code=2` and empty `report-file` on all Action gate rejections, added Python `3.14` to Ubuntu CI and PyPI classifiers, added PyYAML syntax checks for `action.yml` and all workflow files, and added a post-publish `verify-published` job in `publish.yml` to verify the live PyPI wheel and default Action path.
 
 ## [0.7.0] - 2026-12-28
 
@@ -91,6 +110,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 ## 한국어 변경 이력
+
+### [0.7.1] - 2026-12-29
+
+#### 주요 동작 변경 및 수정
+- **TOML · 손상 엔트리 일괄 사전 중단 (`fixer.py`, `profiles.py`, `cli.py`)**:
+  - **혼합 JSON + TOML 편집 동작 변경:** `fix`, `disable`, `enable`, `profile use`가 쓰기 전 전체 선택 파일을 먼저 판정하며, 지원하지 않는 TOML 변경이나 손상된 비-객체 서버 엔트리(`null` / 깨진 리스트 슬롯)가 한 건이라도 필요하면 **종료 코드 `2`와 전체 쓰기 0건**으로 중단합니다. 이미 일치하거나 요청과 무관한 TOML은 JSON 편집을 막지 않습니다.
+  - 구버전 v1 프로필 참조를 `--strict` 확장 전에 `(파일, 컨테이너, 원본 키)` 단위로 해석(누락 종료 `1`, 모호 종료 `2`)하고, 일괄 토글에서 정확한 `raw_key`를 표시 별칭·공백 정규화보다 우선 적용하며, 유효 상태가 이미 같으면 불필요한 재작성·백업을 생략합니다.
+- **백업 전체 가시성 및 잔존 시크릿 보호 (`fixer.py`, `cli.py`, `profiles.py`)**:
+  - 5개 쓰기 명령(`fix --apply`, `disable`, `enable`, `profile use`, `profile shrink --apply`) 모두 쓰기 전 stderr 위험 경고와 성공 후 `.bak`·`.orig.bak` **두 전체 경로 및 `created`/`updated`/`preserved` 상태**를 표시하며, JSONC 주석 손실 경고를 전 편집 경로로 통일했습니다.
+  - 기본 `scan`은 검사한 JSON 설정 바로 옆에 `.bak`/`.orig.bak` 일반 파일이 존재하면 내용을 열지 않고 stderr로 존재 여부를 경고합니다(JSON/SARIF/종료 코드 불변).
+  - `--output`, `--summary-output`, `--save-baseline` 및 프로필 `--file`이 선택한 설정 파일과 인접 `.bak`/`.orig.bak`을 덮어쓰지 못하도록 차단했습니다(종료 `2`, 하드링크 별칭 포함).
+- **원본 HTTP 헤더별 독립 감사 및 출력 마스킹 완성 (`discovery.py`, `rules.py`, `fixer.py`, `cli.py`)**:
+  - `headers`, `httpHeaders`, Codex `http_headers` 각 원본 필드를 `MA001`/`MA008`/`MA010`과 TOML 변경 판정에서 독립 검사해 중복 헤더로 시크릿이 가려지는 문제를 차단하고, JSON `httpHeaders`와 Zed 중첩 `command.env`의 `fix` 치환을 지원합니다.
+  - `profile`(`list`/`save`/`use`/`delete`/`shrink`), `fix`, 토글, `probe --dry-run` 전 출력 경로에서 시크릿 마스킹·제어문자 이스케이프·`ascii:backslashreplace` 안전 JSON 직렬화를 적용했습니다.
+- **`profile shrink` 명확 보고 및 한·영 README 정합성 (`cli.py`, `README.md`, `README.ko.md`)**:
+  - `profile shrink`의 라이브 측정, 설정 적용(`--apply`), 프로필 저장(`--save-as`) 결과를 4가지 플래그 조합별로 분리 보고하고, 예산 내 `--save-as` 저장 안내 누락·빈 `--save-as=` 사전 거부·활성 0대상 처리·JSON `saved_profile_path`를 반영했습니다.
+  - 한·영 README를 무실행 3줄 `uvx mcp-audit-kit` 빠른 시작, 신뢰한 서버 라이브 명령 경고, 3열 클라이언트 지원표(Codex 자동 편집 미지원 명시), 백업 관리 안내, 종료 코드 계약으로 개편했습니다.
+- **CI 및 배포 사후 검증 (`action.yml`, `ci.yml`, `publish.yml`, `pyproject.toml`)**:
+  - 모든 Action 게이트 거부 시 `exit-code=2`와 빈 `report-file`을 기록하고, Ubuntu Python `3.14` CI 및 PyPI classifier, 전 워크플로 PyYAML 구문 검사, `publish.yml`의 실 PyPI wheel·기본 Action 사후 검증 잡(`verify-published`)을 추가했습니다.
 
 ### [0.7.0] - 2026-12-28
 

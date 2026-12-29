@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlparse, urlsplit
 
+from mcp_audit.discovery import iter_config_headers
 from mcp_audit.models import ConfigFile, Finding, ProbeResult, RuleSpec, ServerConfig, Severity
 from mcp_audit.redaction import (
     SECRET_VALUE_PATTERNS,
@@ -586,7 +587,7 @@ def _check_secrets(server: ServerConfig) -> list[Finding]:
 
     for k, v in server.env.items():
         _inspect("env", k, v)
-    for k, v in server.headers.items():
+    for k, v in iter_config_headers(server):
         _inspect("header", k, v)
 
     # Inspect remote URL userinfo, path/fragment tokens, and sensitive query parameters
@@ -1201,7 +1202,7 @@ def _check_workspace_inline_credentials(server: ServerConfig) -> list[Finding]:
     # Check if workspace config carries Authorization headers or sensitive env keys
     # even when not caught by specific secret patterns
     risky_keys: list[str] = []
-    for k, v in server.headers.items():
+    for k, v in iter_config_headers(server):
         if k.lower() in ("authorization", "x-api-key", "api-key") and v and not _is_env_reference(v) and not _is_placeholder(v):
             risky_keys.append(f"header:{k}")
     for k, v in server.env.items():
@@ -1262,7 +1263,7 @@ def _check_unset_env_refs(server: ServerConfig) -> list[Finding]:
 
     for v in server.env.values():
         _scan_value(v)
-    for v in server.headers.values():
+    for _, v in iter_config_headers(server):
         _scan_value(v)
     return findings
 

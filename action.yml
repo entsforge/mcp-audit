@@ -50,7 +50,7 @@ inputs:
   version:
     description: 'Pinned mcp-audit-kit version from PyPI (>=0.7.0) or "source" to run the bundled action source.'
     required: false
-    default: '0.7.0'
+    default: '0.7.1'
   extra-args:
     description: 'Optional additional CLI flags (e.g. --sort tokens --timeout 20).'
     required: false
@@ -89,9 +89,17 @@ runs:
       run: |
         set -euo pipefail
 
-        if [[ "$INPUT_COMMAND" != "scan" && "$INPUT_COMMAND" != "probe" ]]; then
-          echo "::error::Unsupported command '$INPUT_COMMAND'. Expected 'scan' or 'probe'."
+        fail_gate() {
+          echo "::error::$1"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+            echo "report-file=" >> "$GITHUB_OUTPUT"
+          fi
           exit 2
+        }
+
+        if [[ "$INPUT_COMMAND" != "scan" && "$INPUT_COMMAND" != "probe" ]]; then
+          fail_gate "Unsupported command '$INPUT_COMMAND'. Expected 'scan' or 'probe'."
         fi
 
         EXTRA_ARR=()
@@ -102,15 +110,13 @@ runs:
 
         if [[ "$INPUT_ALLOW_PROBE" != "true" ]]; then
           if [[ "$INPUT_COMMAND" == "probe" ]]; then
-            echo "::error::Refusing to run 'probe' in CI without 'allow-probe: true'. Live probing executes configured server commands and must NOT be run on untrusted fork PRs or pull_request_target."
-            exit 2
+            fail_gate "Refusing to run 'probe' in CI without 'allow-probe: true'. Live probing executes configured server commands and must NOT be run on untrusted fork PRs or pull_request_target."
           fi
           if (( ${#EXTRA_ARR[@]} > 0 )); then
             for arg in "${EXTRA_ARR[@]}"; do
               case "$arg" in
                 --probe|--probe=*|--save-baseline|--save-baseline=*|--baseline|--baseline=*)
-                  echo "::error::Refusing live-probing flag '$arg' in CI without 'allow-probe: true'. Live probing executes configured server commands and must NOT be run on untrusted fork PRs or pull_request_target."
-                  exit 2
+                  fail_gate "Refusing live-probing flag '$arg' in CI without 'allow-probe: true'. Live probing executes configured server commands and must NOT be run on untrusted fork PRs or pull_request_target."
                   ;;
               esac
             done
@@ -119,12 +125,10 @@ runs:
 
         if [[ -n "$INPUT_MAX_TOKENS" ]]; then
           if ! [[ "$INPUT_MAX_TOKENS" =~ ^[0-9]+$ ]]; then
-            echo "::error::Invalid max-tokens '$INPUT_MAX_TOKENS'. Expected a non-negative integer."
-            exit 2
+            fail_gate "Invalid max-tokens '$INPUT_MAX_TOKENS'. Expected a non-negative integer."
           fi
           if [[ "$INPUT_COMMAND" == "scan" && "$INPUT_ALLOW_PROBE" != "true" ]]; then
-            echo "::error::'max-tokens' requires live probing (set command: probe and allow-probe: true). Static scan cannot measure tool-schema token budgets."
-            exit 2
+            fail_gate "'max-tokens' requires live probing (set command: probe and allow-probe: true). Static scan cannot measure tool-schema token budgets."
           fi
         fi
 
@@ -141,18 +145,15 @@ runs:
         for arg in "${EXTRA_ARR[@]}"; do
           case "$arg" in
             --|--output|--output=*|-o*|--summary-output|--summary-output=*|--format|--format=*)
-              echo "::error::Use the action inputs for report format and paths."
-              exit 2
+              fail_gate "Use the action inputs for report format and paths."
               ;;
           esac
         done
         if [[ "$OUT_FILE" == *$'\n'* || "$OUT_FILE" == *$'\r'* ]]; then
-          echo "::error::Invalid output path."
-          exit 2
+          fail_gate "Invalid output path."
         fi
         if [[ -n "$OUT_FILE" && "$OUT_FILE" -ef "$INPUT_PATH" ]]; then
-          echo "::error::Input and output must be distinct files."
-          exit 2
+          fail_gate "Input and output must be distinct files."
         fi
 
         if [[ "$INPUT_VERSION" == "source" ]]; then
@@ -166,8 +167,7 @@ runs:
         elif [[ "$INPUT_VERSION" =~ ^([1-9][0-9]*\.[0-9]+|0\.([7-9]|[1-9][0-9]+))\.[0-9]+$ ]]; then
           CLI=(uvx "mcp-audit-kit==${INPUT_VERSION}")
         else
-          echo "::error::Incompatible CLI version '$INPUT_VERSION'. Use 'source' or a pinned release supporting --no-live-probe and --summary-output (>=0.7.0)."
-          exit 2
+          fail_gate "Incompatible CLI version '$INPUT_VERSION'. Use 'source' or a pinned release supporting --no-live-probe and --summary-output (>=0.7.0)."
         fi
 
         ARGS=("$INPUT_COMMAND" "--no-user" "--format" "$FMT" "--fail-on" "$INPUT_FAIL_ON")

@@ -9,73 +9,64 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/entsforge/mcp-audit/blob/main/LICENSE)
 
-Static security linter, live JSON-RPC prober, and tool-schema token profiler for Model Context Protocol (MCP) servers. Zero runtime dependencies (Python 3.11+ stdlib only).
+Audit MCP configs offline. Inspect tools and token budgets on trusted servers with X-Ray, then switch server profiles for each task. Zero runtime dependencies (Python 3.11+ stdlib only).
+
+## Quick Start (zero server execution)
+
+Run without installing via [`uv`](https://docs.astral.sh/uv/) (`uvx` may use the network on first fetch; none of the three commands below execute any MCP server):
+
+```bash
+uvx mcp-audit-kit scan
+uvx mcp-audit-kit check --dry-run npx -y @playwright/mcp
+uvx mcp-audit-kit probe --dry-run
+```
+
+1. **`scan`** — audits discovered workspace + user MCP configs statically (exits `1` if findings meet `--fail-on`).
+2. **`check --dry-run`** — inspects a candidate server command statically before adding it (this example intentionally triggers `MA002` unpinned-package warning and exits `1`; it does **not** run `npx` or collect live tools/tokens).
+3. **`probe --dry-run`** — previews which configured commands/URLs live probing would target without launching anything.
 
 ## Why mcp-audit?
 
-**In plain English:** Think of `mcp-audit` as a quick health check for your AI plugins (MCP servers). In one command, it checks whether any connected server is leaking API keys, asking for unsafe permissions, sneaking hidden instructions, or quietly burning through your prompt tokens.
+**In plain English:** Think of `mcp-audit` as a quick health check for your AI plugins (MCP servers). It checks whether any connected server is leaking API keys, asking for risky permissions, sneaking hidden instructions, or quietly burning through your prompt tokens.
 
 If you use **Claude Code, Cursor, VS Code, or Codex**, connecting several MCP servers comes with three quiet problems:
 - **Leaked keys & risky configs** — API tokens pasted straight into `.mcp.json`, unpinned `npx`/`uvx` commands, or overly broad folder and Docker access.
 - **Hidden token bloat** — in clients that preload all tool schemas, every connected MCP server injects its tool definitions into your prompt on *every turn*, quietly eating up your context window.
 - **Silent tampering ("rug-pulls")** — an MCP server can later change its tool descriptions to sneak hidden instructions into your AI.
 
-**What makes `mcp-audit` different:** Most tools only cover one slice—enterprise scanners require cloud APIs or heavy dependencies, while config managers ignore security and token cost. `mcp-audit` stays a lightweight first-pass CLI focused on three things:
-- **100% offline & zero runtime dependencies:** Sends **0 bytes off your machine by default** (only opt-in `--exact` calls Anthropic's `count_tokens` API) and installs in under a second with Python 3.11+ stdlib only.
-- **Pre-install X-Ray (`check`):** Inspect any new `npx`/`uvx` command or remote MCP URL for token footprint, tool capability profile (`ToolAnnotations` + heuristics), and poisoning *before* adding it to your config.
-- **Audit → Fix → Toggle across 10 clients:** Scan configs (`scan`), migrate leaked keys to `${ENV_VAR}` (`fix`), disable heavy servers across Claude/Cursor/VS Code/Codex/Zed (`disable`/`enable`), and gate PRs in CI (`action.yml`).
+**What makes `mcp-audit` different:**
+- **Offline static scans & zero runtime dependencies:** Static commands send **0 bytes off your machine** (no telemetry, no cloud API; only opt-in `--exact` calls Anthropic's `count_tokens` API) and install in under a second with Python 3.11+ stdlib only.
+- **Pre-install X-Ray (`check`):** Inspect any trusted `npx`/`uvx` command or remote MCP URL for token footprint, tool capability hints (`ToolAnnotations` + heuristics), and poisoning *before* adding it to your config.
+- **Audit → Fix → Toggle across 10 clients:** Scan configs (`scan`), migrate leaked JSON keys to `${ENV_VAR}` (`fix`), toggle heavy servers across supported JSON/JSONC configs (`disable`/`enable`, `profile use`), and gate PRs in CI (`action.yml`). *(Codex CLI TOML configs are discovered, audited, and captured in profile state, while edits remain manual—see [Supported Clients](#supported-clients).)*
 
 ## Install
 
-Run without installing via [`uv`](https://docs.astral.sh/uv/):
-
-```bash
-uvx mcp-audit-kit scan
-```
-
-Or install permanently (exposes both `mcp-audit` and `mcp-audit-kit`):
+Install permanently to expose both `mcp-audit` and `mcp-audit-kit`:
 
 ```bash
 pip install mcp-audit-kit
 ```
 
-## Usage
+## Static & Safe Config Commands
 
 ```bash
-# Pre-install X-Ray: inspect a server's tokens, capabilities, and risks before adding it
-mcp-audit check uvx mcp-server-fetch
-mcp-audit check --dry-run npx -y @playwright/mcp
-
-# Scan workspace + user MCP configs across installed AI clients
+# Scan workspace + user MCP configs across installed AI clients (100% static)
 mcp-audit scan
 
 # Audit a single file in CI (fail on HIGH or CRITICAL; --no-config ignores repo .mcp-audit.toml)
 mcp-audit scan .mcp.json --no-user --no-config --fail-on high -q
 
-# Preview which commands/URLs live probing would run (executes nothing)
-mcp-audit probe .mcp.json --no-user --dry-run
-
-# Live-probe trusted servers, rank by token footprint, and save a schema baseline
-mcp-audit probe .mcp.json --no-user --sort tokens --save-baseline .mcp-baseline.json
-
-# Exact offline BPE counts via optional `tiktoken` extra (`pip install 'mcp-audit-kit[tiktoken]'`)
-mcp-audit probe .mcp.json --no-user --tokenizer o200k_base --sort tokens
-
-# Migrate hardcoded env/header secrets to ${ENV_VAR} (redacted dry-run by default; --apply creates .bak)
+# Migrate hardcoded JSON env/header secrets to ${ENV_VAR} (redacted dry-run by default; --apply creates .bak & .orig.bak)
 mcp-audit fix .mcp.json --no-user
 mcp-audit fix .mcp.json --no-user --apply
 
-# Quickly disable / re-enable a heavy MCP server across discovered client configs
+# Disable / re-enable a heavy MCP server across supported JSON/JSONC configs
 mcp-audit disable excel
 mcp-audit enable excel
 
-# Save & switch task presets across clients, or auto-shrink active servers to fit a token budget
+# Save & switch task presets across clients
 mcp-audit profile save coding
 mcp-audit profile use minimal --dry-run
-mcp-audit profile shrink --budget 6000 --keep filesystem --save-as slim
-
-# Catch silent tool description/schema mutations (rug-pulls) against baseline
-mcp-audit probe .mcp.json --no-user --baseline .mcp-baseline.json
 
 # Export SARIF 2.1.0 for GitHub Code Scanning
 mcp-audit scan .mcp.json --no-user --format sarif --output mcp-audit.sarif
@@ -86,8 +77,51 @@ mcp-audit rules
 mcp-audit init
 ```
 
+## Run Only on Trusted Servers (Live Commands)
+
 > [!WARNING]
-> **`scan` (and `check --dry-run`) are 100% static** and never run any server code. **`probe`, `scan --probe`, and `check` actually spawn configured stdio processes and connect to HTTP endpoints.** By default, stdio probing isolates host environment variables (pass `--inherit-env` only if needed) and HTTP probing blocks redirects. Always preview with `--dry-run` first, and only run live probes against servers you trust or inside a sandbox/container.
+> **`check`, `probe`, `scan --probe`, `scan --baseline`, `scan --save-baseline`, and `profile shrink` actually spawn configured stdio processes and connect to HTTP endpoints.**
+> - `profile shrink` live-probes active servers even **without** `--apply`, and `--save-as <name>` writes your profile store independently of `--apply`.
+> - Passing `--exact` sends probed tool schemas to Anthropic's `api.anthropic.com` `/v1/messages/count_tokens` API (requires `ANTHROPIC_API_KEY`).
+> - By default, stdio probing isolates host environment variables (`--inherit-env` is opt-in) and HTTP probing blocks redirects. Preview with `probe --dry-run` or `check --dry-run` first, and only run live commands against servers you trust or inside a sandbox.
+
+```bash
+# Pre-install X-Ray on a trusted server
+mcp-audit check uvx mcp-server-fetch
+
+# Live-probe trusted servers, rank by token footprint, and save a schema baseline
+mcp-audit probe .mcp.json --no-user --sort tokens --save-baseline .mcp-baseline.json
+
+# Exact offline BPE counts via optional `tiktoken` extra (`pip install 'mcp-audit-kit[tiktoken]'`)
+mcp-audit probe .mcp.json --no-user --tokenizer o200k_base --sort tokens
+
+# Live-probe active servers and plan or apply disables to fit a token budget
+mcp-audit profile shrink --budget 6000 --keep filesystem --save-as slim
+
+# Catch silent tool description/schema mutations (rug-pulls) against baseline
+mcp-audit probe .mcp.json --no-user --baseline .mcp-baseline.json
+```
+
+### Backup Files & Residual Secrets
+
+When `fix --apply`, `disable`, `enable`, `profile use`, or `profile shrink --apply` writes changes (without `--no-backup`), `mcp-audit` creates/updates two sibling backups next to each edited file:
+- `<config>.bak` — previous content right before the latest apply.
+- `<config>.orig.bak` — original content preserved on the first apply.
+
+Because backups retain original file bytes, **they may still contain plaintext credentials** (especially after `fix --apply`).
+- Add your backup filenames to your project's `.gitignore` (e.g. `.mcp.json.bak` and `.mcp.json.orig.bak`) and verify neither file is already tracked by Git (`git ls-files`). `mcp-audit` never edits your `.gitignore` automatically.
+- Rotate/revoke any credential that was committed or shared.
+- Default `scan` warns on stderr if adjacent `.bak`/`.orig.bak` files exist next to scanned JSON configs (without opening them). To explicitly audit trusted local JSON backups or verify after restoring:
+
+```bash
+uvx mcp-audit-kit scan .mcp.json.bak .mcp.json.orig.bak --no-user --no-config
+```
+
+### Exit Codes
+
+- `0` — clean audit, already matching target state, or changes applied/previewed cleanly.
+- `1` — findings met `--fail-on`, token budget not met (`profile shrink`), or requested server/profile not found.
+- `2` — invalid arguments/config, parse/I/O error, strict token budget unverified, or unsupported TOML edit needed (**0 files changed**).
 
 ### Example Output
 
@@ -99,7 +133,7 @@ mcp-audit init
 ```text
 $ mcp-audit probe examples/sample.mcp.json --no-user --server demo-clean --server demo-poisoned --sort tokens
 
-╭─ mcp-audit v0.7.0 ──────────────────────── MCP Security & Token Budget Auditor ─╮
+╭─ mcp-audit v0.7.1 ──────────────────────── MCP Security & Token Budget Auditor ─╮
 │ Configs: 1 · Servers: 2 · Findings: 1 · Schema tokens: ~189 (0.1% of 128k, est) │
 │ CRITICAL: 0   HIGH: 1   MEDIUM: 0   LOW: 0   INFO: 0                            │
 ╰─────────────────────────────────────────────────────────────────────────────────╯
@@ -187,18 +221,20 @@ Passing `mcp-audit` **does not guarantee an MCP server is safe**. Treat it as a 
 
 ## Supported Clients
 
-| Client | Workspace | User | Format |
-| --- | --- | --- | --- |
-| Claude Code | `.mcp.json` | `~/.claude.json`, `~/.claude/settings.json` | JSON |
-| Claude Desktop | — | OS app data `Claude/claude_desktop_config.json` | JSON |
-| Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` | JSON |
-| VS Code | `.vscode/mcp.json` | `Code/User/mcp.json` | JSON / JSONC |
-| OpenAI Codex CLI | `.codex/config.toml` | `~/.codex/config.toml` | TOML |
-| Windsurf | — | `~/.codeium/windsurf/mcp_config.json` | JSON |
-| Gemini CLI / Antigravity | `.gemini/settings.json` | `~/.gemini/settings.json`, `~/.gemini/antigravity/mcp_config.json` | JSON |
-| Zed | `.zed/settings.json` | `~/.config/zed/settings.json` / `%APPDATA%\Zed\settings.json` | JSONC (`context_servers`) |
-| Continue.dev | `.continue/config.json` | `~/.continue/config.json` | JSON (list & dict) |
-| Cline / Roo Code | `.roo/mcp.json` | VS Code `globalStorage` (`cline_mcp_settings.json` / `mcp_settings.json`) | JSON |
+| Client | Workspace | User | Format | Discover & Static Scan | Profile State Save | Auto-Edit (`fix`/`disable`/`enable`/`profile use`) |
+| --- | --- | --- | --- | :---: | :---: | :---: |
+| Claude Code | `.mcp.json` | `~/.claude.json`, `~/.claude/settings.json` | JSON | Yes | Yes | Yes |
+| Claude Desktop | — | OS app data `Claude/claude_desktop_config.json` | JSON | Yes | Yes | Yes |
+| Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` | JSON | Yes | Yes | Yes |
+| VS Code | `.vscode/mcp.json` | `Code/User/mcp.json` | JSON / JSONC | Yes | Yes | Yes *(comments stripped)* |
+| OpenAI Codex CLI | `.codex/config.toml` | `~/.codex/config.toml` | TOML | Yes | Yes | No *(manual edit; exit `2`)* |
+| Windsurf | — | `~/.codeium/windsurf/mcp_config.json` | JSON | Yes | Yes | Yes |
+| Gemini CLI / Antigravity | `.gemini/settings.json` | `~/.gemini/settings.json`, `~/.gemini/antigravity/mcp_config.json` | JSON | Yes | Yes | Yes |
+| Zed | `.zed/settings.json` | `~/.config/zed/settings.json` / `%APPDATA%\Zed\settings.json` | JSONC (`context_servers`) | Yes | Yes | Yes *(comments stripped)* |
+| Continue.dev | `.continue/config.json` | `~/.continue/config.json` | JSON (list & dict) | Yes | Yes | Yes |
+| Cline / Roo Code | `.roo/mcp.json` | VS Code `globalStorage` (`cline_mcp_settings.json` / `mcp_settings.json`) | JSON | Yes | Yes | Yes |
+
+> **Notes:** Editing JSONC files strips comments when writing back (a stderr warning is shown on all edit commands). If `fix`, `disable`, `enable`, or `profile use` requires editing a Codex TOML file, `mcp-audit` aborts with exit code `2` and changes **0 files**—update the TOML file manually, or target only JSON/JSONC configs (positional path for `fix`, e.g. `mcp-audit fix .mcp.json --no-user`; `--path` for `disable`/`enable`/`profile use`, e.g. `mcp-audit disable excel --path .mcp.json --no-user`).
 
 ## Configuration
 
@@ -222,7 +258,7 @@ context_window = 128000
 ```yaml
 repos:
   - repo: https://github.com/entsforge/mcp-audit
-    rev: v0.7.0
+    rev: v0.7.1
     hooks:
       - id: mcp-audit
 ```
@@ -240,7 +276,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: entsforge/mcp-audit@v0.7.0
+      - uses: entsforge/mcp-audit@v0.7.1
         with:
           fail-on: high
           upload-sarif: true

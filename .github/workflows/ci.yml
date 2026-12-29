@@ -12,7 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        exclude:
+          - os: windows-latest
+            python-version: "3.14"
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -26,6 +29,19 @@ jobs:
       - name: Lint with ruff
         run: uv run ruff check src tests
 
+      - name: Validate GitHub Action & workflow YAML syntax
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          uvx --with pyyaml python -c "
+          import pathlib, yaml
+          files = [pathlib.Path('action.yml'), *sorted(pathlib.Path('.github/workflows').glob('*.yml'))]
+          assert files, 'No workflow YAML files found'
+          for f in files:
+              data = yaml.safe_load(f.read_text(encoding='utf-8'))
+              assert isinstance(data, dict), f'Invalid YAML root in {f}'
+              print('YAML OK:', f)
+          "
+
       - name: Run test suite
         run: uv run pytest -v
 
@@ -37,6 +53,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Prepare local mock config for gate tests
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          marker = pathlib.Path("ci_probe_marker.txt")
+          script = pathlib.Path("ci_mock_probe.py")
+          script.write_text(
+              f"import pathlib; pathlib.Path({str(marker)!r}).write_text('started', encoding='utf-8')\n",
+              encoding="utf-8",
+          )
+          pathlib.Path("ci_mock.mcp.json").write_text(
+              json.dumps({"mcpServers": {"sentinel": {"command": sys.executable, "args": [str(script)]}}}),
+              encoding="utf-8",
+          )
+          PY
 
       - name: Smoke test reusable action (static scan)
         uses: ./
@@ -51,11 +83,29 @@ jobs:
         uses: ./
         with:
           version: source
-          path: examples/sample.mcp.json
+          path: ci_mock.mcp.json
           extra-args: '--probe'
 
-      - name: Assert probe gate blocked --probe
-        if: steps.blocked_probe.outcome != 'failure'
+      - name: Verify command probe is blocked without allow-probe
+        id: blocked_cmd
+        continue-on-error: true
+        uses: ./
+        with:
+          version: source
+          command: probe
+          path: ci_mock.mcp.json
+
+      - name: Assert probe gates rejected with exit-code=2, empty report, and 0 server starts
         run: |
-          echo "::error::Expected action.yml to reject '--probe' in extra-args without allow-probe: true"
-          exit 1
+          if [[ "${{ steps.blocked_probe.outcome }}" != "failure" || "${{ steps.blocked_probe.outputs.exit-code }}" != "2" || -n "${{ steps.blocked_probe.outputs.report-file }}" ]]; then
+            echo "::error::Expected extra-args --probe to fail with exit-code=2 and empty report-file"
+            exit 1
+          fi
+          if [[ "${{ steps.blocked_cmd.outcome }}" != "failure" || "${{ steps.blocked_cmd.outputs.exit-code }}" != "2" || -n "${{ steps.blocked_cmd.outputs.report-file }}" ]]; then
+            echo "::error::Expected command: probe to fail with exit-code=2 and empty report-file"
+            exit 1
+          fi
+          if [[ -e ci_probe_marker.txt ]]; then
+            echo "::error::Blocked probe launched local mock server!"
+            exit 1
+          fi

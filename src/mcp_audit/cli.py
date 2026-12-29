@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,11 +18,14 @@ from mcp_audit.baseline import compare_baseline, load_baseline, save_baseline
 from mcp_audit.capabilities import summarize_capabilities
 from mcp_audit.discovery import discover_configs
 from mcp_audit.fixer import (
+    AppliedBackupRecord,
+    FilePatch,
     apply_patches,
     commit_files,
     plan_scoped_server_states,
     plan_secret_fixes,
     plan_server_toggle,
+    sanitize_path_text,
 )
 from mcp_audit.formatters import (
     format_check_json,
@@ -37,6 +42,8 @@ from mcp_audit.formatters import (
 from mcp_audit.models import AuditReport, ConfigFile, ProbeResult, ServerConfig, Severity
 from mcp_audit.probe import probe_server
 from mcp_audit.profiles import (
+    BudgetShrinkPlan,
+    MissingProfileTargetError,
     ProfileEntry,
     capture_profile_state,
     compute_budget_shrink,
@@ -48,7 +55,12 @@ from mcp_audit.profiles import (
     validate_profile_name,
     validate_profiles_store_path,
 )
-from mcp_audit.redaction import collect_server_known_secrets, redact_known_secrets, redact_text
+from mcp_audit.redaction import (
+    collect_server_known_secrets,
+    redact_known_secrets,
+    redact_text,
+    redact_value,
+)
 from mcp_audit.rules import (
     AuditPolicy,
     evaluate_probe_results,
@@ -61,6 +73,30 @@ from mcp_audit.tokens import (
     count_tiktoken_tool_tokens,
     load_tiktoken_encoding,
 )
+
+
+def _stdout_needs_ascii_json() -> bool:
+    enc = (getattr(sys.stdout, "encoding", None) or "utf-8").lower().replace("_", "-")
+    return not enc.startswith("utf-")
+
+
+def _print_json_object(payload: object) -> None:
+    """Serialize JSON safely even on non-UTF-8 streams (e.g. ascii:backslashreplace)."""
+    text = json.dumps(payload, indent=2, ensure_ascii=_stdout_needs_ascii_json())
+    _safe_print(text)
+
+
+def _print_json_text(rendered: str) -> None:
+    """Print pre-rendered JSON text safely on non-UTF-8 streams without invalid escapes."""
+    if _stdout_needs_ascii_json():
+        with contextlib.suppress(json.JSONDecodeError):
+            rendered = json.dumps(json.loads(rendered), indent=2, ensure_ascii=True)
+    _safe_print(rendered)
+
+
+def _sanitize_name_display(name: str) -> str:
+    """Redact known secrets and escape control characters in displayed server/profile names."""
+    return sanitize_path_text(name)
 
 
 def _safe_print(text: str, *, stream=None, end: str = "\n") -> None:
@@ -570,7 +606,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pshrink = prof_sub.add_parser(
         "shrink",
         allow_abbrev=False,
-        help="Live-probe active servers and recommend/apply the heaviest disables to fit a token budget.",
+        help=(
+            "Live-probe active servers (runs commands/HTTP even without --apply) "
+            "and plan or apply disables to fit a token budget."
+        ),
+        description=(
+            "Live-probe active MCP servers to measure tool-schema token budgets and recommend or apply disables. "
+            "WARNING: This command executes configured stdio commands and contacts HTTP endpoints even without "
+            "--apply. --apply updates supported JSON/JSONC config files, while --save-as writes the profile store "
+            "independently of --apply. Requested --apply/--save-as writes still commit even if the target budget "
+            "is not met (exit 1)."
+        ),
     )
     p_pshrink.add_argument(
         "--budget",
@@ -606,14 +652,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pshrink.add_argument(
         "--apply",
         action="store_true",
-        help="Disable recommended servers in config files (default: dry-run preview only).",
+        help="Disable recommended servers in config files (omit to leave config files unchanged).",
     )
     p_pshrink.add_argument("--no-backup", action="store_true", help="Skip .bak backups when --apply is set.")
     p_pshrink.add_argument(
         "--save-as",
         default=None,
         metavar="NAME",
-        help="Optionally save the resulting server set as a named profile.",
+        help="Save the resulting server set as a named profile (writes profile store independently of --apply).",
     )
     p_pshrink.add_argument(
         "--file",
@@ -671,7 +717,12 @@ def _resolve_policy_workspace(paths: list[Path] | None) -> Path:
 def _validate_audit_destinations(
     args: argparse.Namespace, configs: list[ConfigFile], policy_file: Path | None
 ) -> None:
-    protected = [cfg.path for cfg in configs]
+    protected: list[Path] = []
+    for cfg in configs:
+        protected.append(cfg.path)
+        if str(cfg.path) != "<cli>":
+            protected.append(cfg.path.with_name(cfg.path.name + ".bak"))
+            protected.append(cfg.path.with_name(cfg.path.name + ".orig.bak"))
     if policy_file:
         protected.append(policy_file)
     if args.baseline:
@@ -683,8 +734,130 @@ def _validate_audit_destinations(
             if output.resolve() == other.resolve() or (
                 output.exists() and other.exists() and output.samefile(other)
             ):
-                raise ValueError(f"Audit input and output paths must be distinct: {output}")
+                raise ValueError(f"Audit input and output paths must be distinct: {sanitize_path_text(output)}")
         protected.append(output)
+
+
+def _warn_backup_risk_before_write() -> None:
+    _safe_print(
+        "Warning: Backups (.bak and .orig.bak) preserve original file contents and may contain "
+        "plaintext credentials. Do not commit or share backup files; rotate any exposed keys.",
+        stream=sys.stderr,
+    )
+
+
+def _format_backup_summary(rec: AppliedBackupRecord) -> str:
+    if rec.latest_backup is not None and rec.original_backup is not None:
+        return (
+            f"backups: {sanitize_path_text(rec.latest_backup)} ({rec.latest_status}), "
+            f"{sanitize_path_text(rec.original_backup)} ({rec.original_status})"
+        )
+    return "no new backup created (existing backups, if any, were preserved)"
+
+
+def _warn_adjacent_backups(configs: list[ConfigFile]) -> None:
+    """Warn on stderr if exact adjacent .bak/.orig.bak regular files exist next to scanned JSON configs."""
+    explicit_paths: set[Path] = set()
+    for cfg in configs:
+        if str(cfg.path) != "<cli>":
+            try:
+                explicit_paths.add(cfg.path.resolve())
+            except OSError:
+                continue
+
+    seen_configs: set[Path] = set()
+    seen_warned: set[Path] = set()
+    for cfg in configs:
+        if str(cfg.path) == "<cli>" or cfg.path.suffix.lower() == ".toml":
+            continue
+        try:
+            resolved_cfg = cfg.path.resolve()
+        except OSError:
+            continue
+        if resolved_cfg in seen_configs:
+            continue
+        seen_configs.add(resolved_cfg)
+
+        for suffix in (".bak", ".orig.bak"):
+            candidate = cfg.path.with_name(cfg.path.name + suffix)
+            try:
+                st = os.lstat(candidate)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                resolved_cand = candidate.resolve()
+            except OSError:
+                resolved_cand = candidate
+            if resolved_cand in explicit_paths or resolved_cand in seen_warned:
+                continue
+            seen_warned.add(resolved_cand)
+            _safe_print(
+                f"Warning: Adjacent backup file detected (contents not scanned; may contain plaintext credentials): "
+                f"{sanitize_path_text(candidate)}. Remove or exclude from Git before committing.",
+                stream=sys.stderr,
+            )
+
+
+def _warn_jsonc_comments(patches: list[FilePatch]) -> None:
+    """Warn on stderr before writing any JSONC file whose comments will be stripped."""
+    for patch in patches:
+        if patch.had_comments:
+            _safe_print(
+                f"Warning: {sanitize_path_text(patch.path)} contains JSONC comments that will be stripped when applying.",
+                stream=sys.stderr,
+            )
+
+
+def _report_blocked_patches(
+    blocked: list[FilePatch],
+    actionable: list[FilePatch],
+    *,
+    uses_positional_path: bool = False,
+) -> int:
+    """Report unsupported TOML or parse/read errors without mutating any files and return exit 2."""
+    toml_blocked = [p for p in blocked if p.skip_kind == "unsupported_toml"]
+    other_blocked = [p for p in blocked if p.skip_kind != "unsupported_toml"]
+
+    if toml_blocked:
+        _safe_print(
+            "Error: Unsupported TOML edit. No configuration files were changed.",
+            stream=sys.stderr,
+        )
+        for sp in toml_blocked:
+            srvs = (
+                ", ".join(_sanitize_name_display(s) for s in sp.blocked_servers)
+                if sp.blocked_servers
+                else "(matched entries)"
+            )
+            _safe_print(
+                f"  - {sanitize_path_text(sp.path)} (servers: {srvs}): {sp.skipped_reason}",
+                stream=sys.stderr,
+            )
+        if uses_positional_path:
+            _safe_print(
+                "Hint: Update the TOML file manually, or pass only supported JSON/JSONC file path(s) directly "
+                "(e.g. `mcp-audit fix .mcp.json --no-user`).",
+                stream=sys.stderr,
+            )
+        else:
+            _safe_print(
+                "Hint: Update the TOML file manually, or re-run with `--path` targeting only supported JSON/JSONC files.",
+                stream=sys.stderr,
+            )
+
+    for sp in other_blocked:
+        _safe_print(
+            f"Error: Cannot edit {sanitize_path_text(sp.path)}: {redact_text(sp.skipped_reason or '')}",
+            stream=sys.stderr,
+        )
+
+    if actionable:
+        unapplied = ", ".join(sanitize_path_text(p.path) for p in actionable)
+        _safe_print(f"Unapplied plan (aborted before writing): {unapplied}", stream=sys.stderr)
+
+    return 2
 
 
 def _write_reports(args: argparse.Namespace, rendered: str, summary: str | None) -> None:
@@ -695,7 +868,10 @@ def _write_reports(args: argparse.Namespace, rendered: str, summary: str | None)
         files.append((args.summary_output, (summary + "\n").encode("utf-8")))
     commit_files(files)
     if not args.output:
-        _safe_print(rendered)
+        if getattr(args, "format", None) == "json":
+            _print_json_text(rendered)
+        else:
+            _safe_print(rendered)
 
 
 def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
@@ -744,6 +920,9 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
         include_user=not args.no_user,
     )
 
+    if args.command == "scan" and not args.dry_run:
+        _warn_adjacent_backups(configs)
+
     _validate_audit_destinations(args, configs, policy.source_file)
     if args.strict_token_budget and any(cfg.parse_error for cfg in configs):
         _safe_print("Error: Cannot verify --strict-token-budget due to unreadable or invalid configuration.", stream=sys.stderr)
@@ -775,10 +954,10 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
                     continue
                 planned.append(
                     {
-                        "server_name": srv.name,
+                        "server_name": redact_text(srv.name),
                         "transport": srv.transport,
-                        "target": srv.target_summary,
-                        "source_file": str(srv.source_file),
+                        "target": redact_text(srv.target_summary),
+                        "source_file": redact_text(str(srv.source_file)),
                     }
                 )
         if args.format == "json":
@@ -790,7 +969,8 @@ def _run_audit_command(args: argparse.Namespace, *, run_probe: bool) -> int:
             ]
             for item in planned:
                 lines.append(
-                    f"  - {item['server_name']} ({item['transport']}): {item['target']}  [{item['source_file']}]"
+                    f"  - {_sanitize_name_display(item['server_name'])} ({item['transport']}): "
+                    f"{_sanitize_name_display(item['target'])}  [{sanitize_path_text(item['source_file'])}]"
                 )
             out_text = "\n".join(lines)
         _write_reports(args, out_text, f"Dry run. Planned servers: {len(planned)}.")
@@ -942,27 +1122,44 @@ context_window = 128000
 
 def _run_fix_command(args: argparse.Namespace) -> int:
     configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
+    server_filter = set(args.server) if args.server else None
     if not configs:
+        if server_filter:
+            _safe_print(
+                f"Server(s) not found (no MCP configuration files discovered): {', '.join(sorted(server_filter))}",
+                stream=sys.stderr,
+            )
+            return 1
         _safe_print("No MCP configuration files found.")
         return 0
 
-    server_filter = set(args.server) if args.server else None
     patches = plan_secret_fixes(configs, server_filter=server_filter)
 
-    actionable = [p for p in patches if p.changes and not p.skipped_reason]
-    skipped = [p for p in patches if p.skipped_reason]
+    blocked = [p for p in patches if p.skip_kind is not None]
+    actionable = [p for p in patches if p.changes and p.skip_kind is None]
 
-    for sp in skipped:
-        _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
+    if blocked:
+        return _report_blocked_patches(blocked, actionable, uses_positional_path=True)
+
+    if server_filter:
+        discovered = {s.name for c in configs for s in c.servers} | {
+            s.raw_key for c in configs for s in c.servers if s.raw_key
+        }
+        missing = sorted(server_filter - discovered)
+        if missing:
+            _safe_print(
+                f"Server(s) not found in discovered configs: {', '.join(_sanitize_name_display(m) for m in missing)}",
+                stream=sys.stderr,
+            )
+            return 1
 
     if not actionable:
         _safe_print("No hardcoded env/header secrets requiring migration were found.")
         return 0
 
     env_reminders: list[tuple[str, str, Path]] = []
+    _warn_jsonc_comments(actionable)
     for patch in actionable:
-        if patch.had_comments:
-            _safe_print(f"Warning: {patch.path} contains JSONC comments that will be stripped when applying.", stream=sys.stderr)
         diff = patch.unified_diff()
         if diff:
             _safe_print(diff)
@@ -972,13 +1169,15 @@ def _run_fix_command(args: argparse.Namespace) -> int:
                 env_reminders.append((ch.env_var, ch.server_name, patch.path))
 
     if args.apply:
-        written = apply_patches(actionable, backup=not args.no_backup)
-        for path, bak in written:
-            bak_note = f" (backup: {bak.name})" if bak else ""
-            _safe_print(f"Updated {path}{bak_note}")
+        if not args.no_backup:
+            _warn_backup_risk_before_write()
+        backup_records: list[AppliedBackupRecord] = []
+        apply_patches(actionable, backup=not args.no_backup, backup_records=backup_records)
+        for rec in backup_records:
+            _safe_print(f"Updated {sanitize_path_text(rec.target)} ({_format_backup_summary(rec)})")
     else:
         _safe_print(f"Dry run: {sum(len(p.changes) for p in actionable)} secret(s) across {len(actionable)} file(s) would be migrated.")
-        _safe_print("Re-run with --apply to write changes (creates .bak backups by default).")
+        _safe_print("Re-run with --apply to write changes (creates .bak and .orig.bak backups by default).")
 
     if env_reminders:
         _safe_print("\nSet these environment variables before restarting your MCP client:")
@@ -986,7 +1185,9 @@ def _run_fix_command(args: argparse.Namespace) -> int:
         for var, srv, path in env_reminders:
             if var not in seen_vars:
                 seen_vars.add(var)
-                _safe_print(f'  export {var}="..."  # server={srv} ({path.name})')
+                _safe_print(
+                    f'  export {var}="..."  # server={_sanitize_name_display(srv)} ({sanitize_path_text(path.name)})'
+                )
     return 0
 
 
@@ -997,33 +1198,57 @@ def _run_toggle_command(args: argparse.Namespace, *, disable: bool) -> int:
         return 1
 
     patches = plan_server_toggle(configs, args.servers, disable=disable)
-    actionable = [p for p in patches if p.changes and not p.skipped_reason]
-    skipped = [p for p in patches if p.skipped_reason]
+    blocked = [p for p in patches if p.skip_kind is not None]
+    actionable = [p for p in patches if p.changes and p.skip_kind is None]
 
-    for sp in skipped:
-        _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
+    if blocked:
+        return _report_blocked_patches(blocked, actionable, uses_positional_path=False)
+
+    discovered_exact = {s.name for c in configs for s in c.servers} | {
+        s.raw_key for c in configs for s in c.servers if s.raw_key
+    }
+    discovered_stripped = {n.strip() for n in discovered_exact if n.strip()}
+    missing = [
+        req for req in args.servers if req not in discovered_exact and req.strip() not in discovered_stripped
+    ]
+    if missing:
+        _safe_print(
+            f"Server(s) not found in discovered configs: {', '.join(_sanitize_name_display(m) for m in missing)}",
+            stream=sys.stderr,
+        )
+        discovered = sorted({_sanitize_name_display(s.name) for c in configs for s in c.servers})
+        if discovered:
+            _safe_print(f"Discovered servers: {', '.join(discovered)}", stream=sys.stderr)
+        return 1
 
     if not actionable:
-        discovered = sorted({s.name for c in configs for s in c.servers})
+        discovered = sorted({_sanitize_name_display(s.name) for c in configs for s in c.servers})
         verb = "disable" if disable else "enable"
-        _safe_print(f"No matching server changes needed to {verb} {', '.join(args.servers)}.")
+        safe_reqs = ", ".join(_sanitize_name_display(s) for s in args.servers)
+        _safe_print(f"No matching server changes needed to {verb} {safe_reqs}.")
         if discovered:
             _safe_print(f"Discovered servers: {', '.join(discovered)}")
-        return 0 if any(s in discovered for s in args.servers) else 1
+        return 0
 
     verb_past = "Disabled" if disable else "Enabled"
     if args.dry_run:
+        _warn_jsonc_comments(actionable)
         for patch in actionable:
             _safe_print(patch.unified_diff())
             _safe_print("")
         _safe_print(f"Dry run: would update {len(actionable)} file(s).")
         return 0
 
-    written = apply_patches(actionable, backup=not args.no_backup)
-    for (patch, (path, bak)) in zip(actionable, written, strict=True):
-        names = ", ".join(c.server_name for c in patch.changes)
-        bak_note = f" (backup: {bak.name})" if bak else ""
-        _safe_print(f"{verb_past} [{names}] in {path}{bak_note}")
+    _warn_jsonc_comments(actionable)
+    if not args.no_backup:
+        _warn_backup_risk_before_write()
+    backup_records: list[AppliedBackupRecord] = []
+    apply_patches(actionable, backup=not args.no_backup, backup_records=backup_records)
+    for patch, rec in zip(actionable, backup_records, strict=True):
+        names = ", ".join(_sanitize_name_display(c.server_name) for c in patch.changes)
+        _safe_print(
+            f"{verb_past} [{names}] in {sanitize_path_text(rec.target)} ({_format_backup_summary(rec)})"
+        )
     return 0
 
 
@@ -1270,11 +1495,25 @@ def _run_check_command(args: argparse.Namespace) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
+    elif args.format == "json":
+        _print_json_text(rendered)
     else:
         _safe_print(rendered)
 
     report = AuditReport(configs=[cfg], findings=findings, probes=[probe] if probe else [])
     return 1 if report.has_failure(args.fail_on) else 0
+
+
+def _profile_listing(profiles: dict[str, ProfileEntry]) -> dict[str, object]:
+    """Mask keys as well as values, keeping distinct profiles after redaction."""
+    listing = {}
+    for name, entry in profiles.items():
+        label = _sanitize_name_display(name)
+        if label in listing:
+            # Brackets cannot occur in stored profile names.
+            label = f"{label} [{len(listing) + 1}]"
+        listing[label] = redact_value(entry.to_dict())
+    return listing
 
 
 def _run_profile_command(args: argparse.Namespace) -> int:
@@ -1286,89 +1525,65 @@ def _run_profile_command(args: argparse.Namespace) -> int:
         )
         return 2
 
-    store_path: Path = args.profile_file or default_profiles_path()
+    store_path = (args.profile_file or default_profiles_path()).expanduser()
+    safe_store = sanitize_path_text(store_path)
 
     if action == "list":
-        try:
-            profiles = load_profiles(store_path)
-        except ValueError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        profiles = load_profiles(store_path)
         if args.format == "json":
-            _safe_print(
-                json.dumps(
-                    {
-                        "profiles_file": str(store_path),
-                        "profiles": {k: v.to_dict() for k, v in profiles.items()},
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            _print_json_object({"profiles_file": safe_store, "profiles": _profile_listing(profiles)})
             return 0
         if not profiles:
-            _safe_print(f"No saved profiles found in {store_path}.")
+            _safe_print(f"No saved profiles found in {safe_store}.")
             _safe_print("Create one with: mcp-audit profile save <name>")
             return 0
-        _safe_print(f"Saved MCP Profiles ({len(profiles)}) — {store_path}\n")
+        _safe_print(f"Saved MCP Profiles ({len(profiles)}) — {safe_store}\n")
         for name, entry in profiles.items():
-            desc = f" — {entry.description}" if entry.description else ""
-            _safe_print(f"  {name}{desc}")
-            _safe_print(f"    enabled ({len(entry.enabled)}):  {', '.join(entry.enabled) or '(none)'}")
-            _safe_print(f"    disabled ({len(entry.disabled)}): {', '.join(entry.disabled) or '(none)'}")
+            desc = f" — {_sanitize_name_display(entry.description)}" if entry.description else ""
+            _safe_print(f"  {_sanitize_name_display(name)}{desc}")
+            enabled = ", ".join(map(_sanitize_name_display, entry.enabled)) or "(none)"
+            disabled = ", ".join(map(_sanitize_name_display, entry.disabled)) or "(none)"
+            _safe_print(f"    enabled ({len(entry.enabled)}):  {enabled}")
+            _safe_print(f"    disabled ({len(entry.disabled)}): {disabled}")
         return 0
 
     if action == "delete":
-        try:
-            target_name = validate_profile_name(args.name)
-            profiles = load_profiles(store_path)
-        except ValueError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        target_name = validate_profile_name(args.name)
+        safe_target = _sanitize_name_display(target_name)
+        profiles = load_profiles(store_path)
         if target_name not in profiles:
-            _safe_print(f"Profile `{target_name}` not found in {store_path}.", stream=sys.stderr)
+            _safe_print(f"Profile `{safe_target}` not found in {safe_store}.", stream=sys.stderr)
             return 1
         del profiles[target_name]
         save_profiles(store_path, profiles)
-        _safe_print(f"Deleted profile `{target_name}` from {store_path}")
+        _safe_print(f"Deleted profile `{safe_target}` from {safe_store}")
         return 0
 
     if action == "save":
-        try:
-            valid_name = validate_profile_name(args.name)
-            profiles = load_profiles(store_path)
-        except ValueError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        valid_name = validate_profile_name(args.name)
         configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
         if not configs:
             _safe_print("No MCP configuration files found.", stream=sys.stderr)
             return 1
-        try:
-            validate_profiles_store_path(store_path, configs)
-            entry = capture_profile_state(configs, valid_name, description=args.description)
-            profiles[valid_name] = entry
-            save_profiles(store_path, profiles)
-        except (ValueError, OSError) as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        validate_profiles_store_path(store_path, configs)
+        profiles = load_profiles(store_path)
+        entry = capture_profile_state(configs, valid_name, description=args.description)
+        profiles[valid_name] = entry
+        save_profiles(store_path, profiles)
         _safe_print(
-            f"Saved profile `{valid_name}` to {store_path} "
+            f"Saved profile `{_sanitize_name_display(valid_name)}` to {safe_store} "
             f"(entries: {len(entry.entries)}, enabled: {len(entry.enabled)}, disabled: {len(entry.disabled)})"
         )
         return 0
 
     if action == "use":
-        try:
-            target_name = validate_profile_name(args.name)
-            profiles = load_profiles(store_path)
-        except ValueError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        target_name = validate_profile_name(args.name)
+        safe_target = _sanitize_name_display(target_name)
+        profiles = load_profiles(store_path)
         if target_name not in profiles:
-            available = ", ".join(sorted(profiles)) or "(none)"
+            available = ", ".join(map(_sanitize_name_display, sorted(profiles))) or "(none)"
             _safe_print(
-                f"Profile `{target_name}` not found in {store_path}. Available: {available}",
+                f"Profile `{safe_target}` not found in {safe_store}. Available: {available}",
                 stream=sys.stderr,
             )
             return 1
@@ -1379,35 +1594,41 @@ def _run_profile_command(args: argparse.Namespace) -> int:
 
         try:
             patches = plan_profile_apply(configs, profiles[target_name], strict=bool(args.strict))
-        except ValueError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
+        except MissingProfileTargetError as exc:
+            _safe_print(f"Error: {sanitize_path_text(str(exc))}", stream=sys.stderr)
+            return 1
 
-        actionable = [p for p in patches if p.changes and not p.skipped_reason]
-        skipped = [p for p in patches if p.skipped_reason]
-        for sp in skipped:
-            _safe_print(f"Skipped {sp.path}: {sp.skipped_reason}", stream=sys.stderr)
+        blocked = [p for p in patches if p.skip_kind is not None]
+        actionable = [p for p in patches if p.changes and p.skip_kind is None]
+
+        if blocked:
+            return _report_blocked_patches(blocked, actionable, uses_positional_path=False)
 
         if not actionable:
-            _safe_print(f"Configs already match profile `{target_name}` (no changes needed).")
+            _safe_print(f"Configs already match profile `{safe_target}` (no changes needed).")
             return 0
 
         if args.dry_run:
+            _warn_jsonc_comments(actionable)
             for patch in actionable:
                 _safe_print(patch.unified_diff())
                 _safe_print("")
-            _safe_print(f"Dry run: applying profile `{target_name}` would update {len(actionable)} file(s).")
+            _safe_print(f"Dry run: applying profile `{safe_target}` would update {len(actionable)} file(s).")
             return 0
 
-        try:
-            written = apply_patches(actionable, backup=not args.no_backup)
-        except OSError as exc:
-            _safe_print(f"Error: {exc}", stream=sys.stderr)
-            return 2
-        for patch, (path, bak) in zip(actionable, written, strict=True):
-            summary = ", ".join(f"{c.server_name}->{c.new_value}" for c in patch.changes)
-            bak_note = f" (backup: {bak.name})" if bak else ""
-            _safe_print(f"Applied profile `{target_name}` to {path}: [{summary}]{bak_note}")
+        _warn_jsonc_comments(actionable)
+        if not args.no_backup:
+            _warn_backup_risk_before_write()
+        backup_records: list[AppliedBackupRecord] = []
+        apply_patches(actionable, backup=not args.no_backup, backup_records=backup_records)
+        for patch, rec in zip(actionable, backup_records, strict=True):
+            summary = ", ".join(
+                f"{_sanitize_name_display(c.server_name)}->{c.new_value}" for c in patch.changes
+            )
+            _safe_print(
+                f"Applied profile `{safe_target}` to {sanitize_path_text(rec.target)}: "
+                f"[{summary}] ({_format_backup_summary(rec)})"
+            )
         return 0
 
     if action == "shrink":
@@ -1420,18 +1641,13 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             try:
                 tiktoken_enc = load_tiktoken_encoding(args.tokenizer)
             except RuntimeError as exc:
-                _safe_print(f"Error: {exc}", stream=sys.stderr)
+                _safe_print(f"Error: {_sanitize_name_display(str(exc))}", stream=sys.stderr)
                 return 2
 
         save_as_name: str | None = None
         existing_profiles: dict[str, ProfileEntry] | None = None
-        if args.save_as:
-            try:
-                save_as_name = validate_profile_name(args.save_as)
-                existing_profiles = load_profiles(store_path)
-            except ValueError as exc:
-                _safe_print(f"Error: {exc}", stream=sys.stderr)
-                return 2
+        if args.save_as is not None:
+            save_as_name = validate_profile_name(args.save_as)
 
         configs = discover_configs(paths=args.paths or None, include_user=not args.no_user)
         if not configs:
@@ -1442,11 +1658,8 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             _safe_print("Error: Cannot plan a budget with unreadable or invalid configuration.", stream=sys.stderr)
             return 2
         if save_as_name is not None:
-            try:
-                validate_profiles_store_path(store_path, configs)
-            except ValueError as exc:
-                _safe_print(f"Error: {exc}", stream=sys.stderr)
-                return 2
+            validate_profiles_store_path(store_path, configs)
+            existing_profiles = load_profiles(store_path)
 
         targets = [
             srv
@@ -1456,8 +1669,51 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             if not srv.disabled
         ]
         if not targets:
-            _safe_print("No enabled MCP servers to probe.")
-            return 0
+            wants_write = bool(args.apply or save_as_name)
+            empty_plan = BudgetShrinkPlan(
+                budget_tokens=args.budget,
+                current_tokens=0,
+                projected_tokens=0,
+                budget_met=not wants_write,
+            )
+            if wants_write:
+                _safe_print(
+                    "Error: No enabled MCP servers to probe; skipping --apply/--save-as. "
+                    "Use `mcp-audit profile save <name>` to snapshot an all-disabled state.",
+                    stream=sys.stderr,
+                )
+            if args.format == "json":
+                _print_json_object(
+                    {
+                        **empty_plan.to_dict(),
+                        "applied": bool(args.apply),
+                        "updated_files": [],
+                        "saved_profile": None,
+                        "saved_profile_path": None,
+                    }
+                )
+                return 1 if wants_write else 0
+            if not wants_write:
+                _safe_print("No enabled MCP servers to probe. Plan only. No config or profile written.")
+            return 1 if wants_write else 0
+
+        safe_name = _sanitize_name_display(save_as_name) if save_as_name else None
+        actions_desc: list[str] = []
+        if args.apply:
+            actions_desc.append("update config files (--apply)")
+        if save_as_name:
+            actions_desc.append(f"save profile `{safe_name}` (--save-as)")
+        write_summary = ", ".join(actions_desc) if actions_desc else "no config or profile writes (plan only)"
+        _safe_print(
+            f"Live probing {len(targets)} enabled MCP server(s) (may run local commands or contact HTTP endpoints); "
+            f"requested actions: {write_summary}.",
+            stream=sys.stderr,
+        )
+        if args.apply or save_as_name:
+            _safe_print(
+                "Note: Requested --apply/--save-as writes will still be committed even if the token budget is not met (exit 1).",
+                stream=sys.stderr,
+            )
 
         max_workers = max(1, int(args.jobs))
         if len(targets) > 1 and max_workers > 1:
@@ -1506,23 +1762,36 @@ def _run_profile_command(args: argparse.Namespace) -> int:
             )
             profile_store = (store_path, encode_profiles(store_path, existing_profiles))
 
+        if args.apply and actionable:
+            _warn_jsonc_comments(actionable)
+            if not args.no_backup:
+                _warn_backup_risk_before_write()
+
+        backup_records: list[AppliedBackupRecord] = []
         written = apply_patches(
-            actionable if args.apply else [], backup=not args.no_backup, profile_store=profile_store
+            actionable if args.apply else [],
+            backup=not args.no_backup,
+            profile_store=profile_store,
+            backup_records=backup_records,
         )
-        applied_files = [str(path) for path, _ in written]
+        applied_files = [redact_text(str(path)) for path, _ in written]
+        saved_profile_path_str = safe_store if save_as_name else None
 
         if args.format == "json":
-            _safe_print(
-                json.dumps(
-                    {
-                        **plan.to_dict(),
-                        "applied": bool(args.apply),
-                        "updated_files": applied_files,
-                        "saved_profile": save_as_name,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+            if args.apply and backup_records:
+                for rec in backup_records:
+                    _safe_print(
+                        f"Updated {sanitize_path_text(rec.target)} ({_format_backup_summary(rec)})",
+                        stream=sys.stderr,
+                    )
+            _print_json_object(
+                {
+                    **plan.to_dict(),
+                    "applied": bool(args.apply),
+                    "updated_files": applied_files,
+                    "saved_profile": safe_name,
+                    "saved_profile_path": saved_profile_path_str,
+                }
             )
             return 0 if plan.budget_met else 1
 
@@ -1535,12 +1804,12 @@ def _run_profile_command(args: argparse.Namespace) -> int:
         )
         if plan.failed_probes:
             _safe_print(
-                f"  Failed probes (unmeasured): {', '.join(plan.failed_probes)}",
+                f"  Failed probes (unmeasured): {', '.join(_sanitize_name_display(n) for n in plan.failed_probes)}",
                 stream=sys.stderr,
             )
         if plan.uneditable_servers:
             _safe_print(
-                f"  Uneditable servers (e.g. TOML): {', '.join(plan.uneditable_servers)}",
+                f"  Uneditable servers (e.g. TOML): {', '.join(_sanitize_name_display(n) for n in plan.uneditable_servers)}",
                 stream=sys.stderr,
             )
         if not plan.to_disable:
@@ -1548,29 +1817,39 @@ def _run_profile_command(args: argparse.Namespace) -> int:
                 _safe_print("  Status: Already within budget (no servers need to be disabled).")
             else:
                 _safe_print("  Status: Budget cannot be met (check failed probes, uneditable TOML configs, or --keep servers).")
-            return 0 if plan.budget_met else 1
-
-        _safe_print("\n  Recommended to disable:")
-        for name, tok in plan.to_disable:
-            _safe_print(f"    - {name:<22} (-{prefix}{tok:,}t)")
-        if plan.kept:
-            _safe_print("\n  Kept active:")
-            for name, tok in plan.kept:
-                pin = " [pinned]" if name in plan.pinned_kept else ""
-                _safe_print(f"    + {name:<22} ({prefix}{tok:,}t){pin}")
-
-        if args.apply:
-            for p_str in applied_files:
-                _safe_print(f"\nUpdated {p_str}")
         else:
-            for patch in actionable:
-                diff = patch.unified_diff()
-                if diff:
-                    _safe_print("\n" + diff)
-            _safe_print("\nDry run: re-run with --apply to disable the recommended server(s) (creates .bak backups).")
+            _safe_print("\n  Recommended to disable:")
+            for name, tok in plan.to_disable:
+                _safe_print(f"    - {_sanitize_name_display(name):<22} (-{prefix}{tok:,}t)")
+            if plan.kept:
+                _safe_print("\n  Kept active:")
+                for name, tok in plan.kept:
+                    pin = " [pinned]" if name in plan.pinned_kept else ""
+                    _safe_print(f"    + {_sanitize_name_display(name):<22} ({prefix}{tok:,}t){pin}")
+            if not args.apply:
+                for patch in actionable:
+                    diff = patch.unified_diff()
+                    if diff:
+                        _safe_print("\n" + diff)
 
-        if save_as_name:
-            _safe_print(f"Saved shrunk profile `{save_as_name}` to {store_path}")
+        # Report actual config & profile store outcomes clearly for all 4 flag combinations
+        if args.apply:
+            if backup_records:
+                for rec in backup_records:
+                    _safe_print(
+                        f"\nUpdated {sanitize_path_text(rec.target)} ({_format_backup_summary(rec)})"
+                    )
+            else:
+                _safe_print("\nConfig apply requested: no config changes needed.")
+            if save_as_name:
+                _safe_print(f"Saved shrunk profile `{safe_name}` to {safe_store}")
+        elif save_as_name:
+            _safe_print(
+                f"\nConfigs unchanged. Saved shrunk profile `{safe_name}` to {safe_store}"
+            )
+        else:
+            _safe_print("\nPlan only. No config or profile written.")
+
         if not plan.budget_met:
             _safe_print(
                 f"Warning: Budget ({args.budget:,}t) not confirmed met "
@@ -1613,7 +1892,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(args)
     except (OSError, ValueError) as exc:
-        _safe_print(f"Error: {exc}", stream=sys.stderr)
+        message = _sanitize_name_display(str(exc)) if args.command == "profile" else str(exc)
+        _safe_print(f"Error: {message}", stream=sys.stderr)
         return 2
 
 

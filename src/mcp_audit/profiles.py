@@ -15,9 +15,15 @@ from mcp_audit.fixer import (
     commit_files,
     inspect_json_server_entries,
     plan_scoped_server_states,
-    plan_server_states,
+    resolve_server_names,
+    sanitize_path_text,
 )
 from mcp_audit.models import ConfigFile, ProbeResult
+from mcp_audit.redaction import redact_text
+
+
+class MissingProfileTargetError(ValueError):
+    """Raised when a legacy v1 profile references server name(s) not present in selected configs."""
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
@@ -113,14 +119,19 @@ def _validate_entries(value: Any, *, field_path: str) -> list[ProfileTarget]:
 
 
 def validate_profiles_store_path(store_path: Path, configs: list[ConfigFile]) -> None:
-    """Refuse writing profiles over any discovered MCP configuration file."""
+    """Reserve the settings and both backup names, even before the first edit."""
     resolved_store = store_path.expanduser().resolve()
     for cfg in configs:
-        if cfg.path.expanduser().resolve() == resolved_store:
-            raise ValueError(
-                f"Refusing to use MCP config file `{store_path}` as the profile store. "
-                "Pass a separate `--file` path (e.g. ~/.config/mcp-audit/profiles.json)."
-            )
+        path = cfg.path.expanduser().resolve()
+        for suffix in ("", ".bak", ".orig.bak"):
+            reserved = path.with_name(path.name + suffix)
+            if resolved_store == reserved.resolve() or (
+                resolved_store.exists() and reserved.exists() and resolved_store.samefile(reserved)
+            ):
+                raise ValueError(
+                    f"Refusing to use MCP config or backup path `{sanitize_path_text(store_path)}` "
+                    "as the profile store. Pass a separate `--file` path."
+                )
 
 
 def load_profiles(path: Path) -> dict[str, ProfileEntry]:
@@ -286,47 +297,6 @@ def capture_profile_state(
     )
 
 
-def _find_v1_name_collisions(
-    configs: list[ConfigFile],
-    target_names: set[str],
-) -> dict[str, list[str]]:
-    """Return `{server_name: [location_desc, ...]}` for any name matching >1 entry across configs."""
-    matches: dict[str, list[str]] = {}
-    seen_files: set[Path] = set()
-    stripped_targets = {n.strip() for n in target_names if n.strip()}
-
-    for cfg in configs:
-        resolved = cfg.path.resolve()
-        if resolved in seen_files or cfg.parse_error:
-            continue
-        seen_files.add(resolved)
-
-        inspected, _skip = inspect_json_server_entries(cfg.path)
-        if inspected is not None:
-            for container_id, raw_key, display_name, _dis in inspected:
-                base = display_name.split(" (", 1)[0]
-                matched_key: str | None = None
-                if raw_key in target_names:
-                    matched_key = raw_key
-                elif display_name in target_names:
-                    matched_key = display_name
-                elif base in target_names:
-                    matched_key = base
-                elif raw_key.strip() in stripped_targets:
-                    matched_key = raw_key.strip()
-                elif base.strip() in stripped_targets:
-                    matched_key = base.strip()
-                if matched_key is not None:
-                    matches.setdefault(matched_key, []).append(f"{cfg.path} ({container_id}.{raw_key})")
-        else:
-            for srv in cfg.servers:
-                if srv.name in target_names or srv.name.strip() in stripped_targets:
-                    key = srv.name if srv.name in target_names else srv.name.strip()
-                    matches.setdefault(key, []).append(f"{cfg.path} ({srv.name})")
-
-    return {k: locs for k, locs in matches.items() if len(locs) > 1}
-
-
 def plan_profile_apply(
     configs: list[ConfigFile],
     profile: ProfileEntry,
@@ -336,9 +306,14 @@ def plan_profile_apply(
     """Build FilePatches to switch discovered configs to `profile`.
 
     - v2 profiles (`profile.entries`): restore exact per-(file, container, server) states.
-    - Legacy v1 name-based profiles: reject with ValueError if any referenced name matches
-      multiple distinct server entries across configs (preventing silent cross-file overwrites).
+    - Legacy v1 name-based profiles: reject with ValueError (exit 2) if any referenced name matches
+      multiple distinct server entries across configs, or MissingProfileTargetError (exit 1) if any
+      referenced name is missing from the selected configs (checked BEFORE expanding `--strict`).
     """
+    for cfg in configs:
+        if cfg.parse_error:
+            raise ValueError(f"Cannot apply profile with unreadable or invalid configuration {cfg.path}: {cfg.parse_error}")
+
     if profile.entries:
         desired_scoped: dict[tuple[Path, str, str], bool] = {}
         for item in profile.entries:
@@ -346,7 +321,7 @@ def plan_profile_apply(
             if key in desired_scoped:
                 raise ValueError(f"Duplicate profile entry for {item.server!r} in {item.path}.")
             desired_scoped[key] = item.disabled
-        selected = {cfg.path.resolve() for cfg in configs if not cfg.parse_error}
+        selected = {cfg.path.resolve() for cfg in configs}
         if not any(path in selected for path, _, _ in desired_scoped):
             raise ValueError(f"No readable configuration selected for profile {profile.name!r}.")
         return plan_scoped_server_states(
@@ -355,32 +330,21 @@ def plan_profile_apply(
             strict_disable_others=strict,
         )
 
-    # Legacy v1 name-based profile
-    desired: dict[str, bool] = {}
-    for srv in profile.disabled:
-        desired[srv] = True
-    for srv in profile.enabled:
-        desired[srv] = False
-
-    collisions = _find_v1_name_collisions(configs, set(desired.keys()))
-    if collisions:
-        details = "; ".join(f"`{name}` -> [{', '.join(locs)}]" for name, locs in sorted(collisions.items()))
-        raise ValueError(
-            f"Ambiguous legacy name-based profile `{profile.name}` matches multiple server entries: "
-            f"{details}. Re-save the profile with `mcp-audit profile save {profile.name}` to record exact file/container entries, "
-            "or use `mcp-audit disable/enable` for explicit cross-client bulk toggles."
+    # Resolve every v1 reference before strict mode can disable unmentioned entries.
+    matches = resolve_server_names(configs, set(profile.enabled) | set(profile.disabled))
+    missing = [sanitize_path_text(name) for name, targets in matches.items() if not targets]
+    if missing:
+        raise MissingProfileTargetError(
+            f"Profile `{profile.name}` references server(s) not found in selected configs: {', '.join(missing)}"
         )
 
-    if strict:
-        enabled_set = set(profile.enabled)
-        for cfg in configs:
-            if cfg.parse_error:
-                continue
-            for s in cfg.servers:
-                if s.name not in enabled_set:
-                    desired[s.name] = True
-
-    return plan_server_states(configs, desired)
+    scoped = {matches[name][0]: True for name in profile.disabled}
+    for name in profile.enabled:
+        key = matches[name][0]
+        if key in scoped:
+            raise ValueError(f"Conflicting profile states for {sanitize_path_text(name)!r}.")
+        scoped[key] = False
+    return plan_scoped_server_states(configs, scoped, strict_disable_others=strict)
 
 
 @dataclass
@@ -409,11 +373,11 @@ class BudgetShrinkPlan:
             "projected_tokens": self.projected_tokens,
             "saved_tokens": self.saved_tokens,
             "budget_met": self.budget_met,
-            "to_disable": [{"server": n, "tokens": t} for n, t in self.to_disable],
-            "kept": [{"server": n, "tokens": t} for n, t in self.kept],
-            "pinned_kept": list(self.pinned_kept),
-            "failed_probes": list(self.failed_probes),
-            "uneditable_servers": list(self.uneditable_servers),
+            "to_disable": [{"server": redact_text(n), "tokens": t} for n, t in self.to_disable],
+            "kept": [{"server": redact_text(n), "tokens": t} for n, t in self.kept],
+            "pinned_kept": [redact_text(n) for n in self.pinned_kept],
+            "failed_probes": [redact_text(n) for n in self.failed_probes],
+            "uneditable_servers": [redact_text(n) for n in self.uneditable_servers],
         }
 
 

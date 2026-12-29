@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -202,6 +203,19 @@ def _normalize_str_dict(obj: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in obj.items() if v is not None}
 
 
+HEADER_FIELDS = ("headers", "httpHeaders", "http_headers")
+
+
+def iter_config_headers(server: ServerConfig) -> Iterator[tuple[str, str]]:
+    """Inspect every configured value, even when another field wins on the wire."""
+    if any(field in server.raw for field in HEADER_FIELDS):
+        for field in HEADER_FIELDS:
+            yield from _normalize_str_dict(server.raw.get(field)).items()
+    else:
+        # CLI checks and manually constructed servers have no raw config.
+        yield from server.headers.items()
+
+
 def _normalize_server(
     name: str,
     entry: Any,
@@ -242,7 +256,9 @@ def _normalize_server(
         url = str(url)
 
     env = _normalize_str_dict(raw_env)
-    headers = _normalize_str_dict(entry.get("headers") or entry.get("httpHeaders"))
+    headers: dict[str, str] = {}
+    for hdr_key in HEADER_FIELDS:
+        headers.update(_normalize_str_dict(entry.get(hdr_key)))
 
     disabled = bool(entry.get("disabled", False))
     if "enabled" in entry and entry["enabled"] is False:
@@ -294,14 +310,14 @@ def _extract_server_block(
             server.raw_key = str(name)
             servers.append(server)
     elif isinstance(block, list):
-        # Continue.dev supports list-based `mcpServers: [{name, command, ...}]`
+        # Keep malformed slots visible under the same positional name used by the editor.
         for idx, entry in enumerate(block):
-            if isinstance(entry, dict):
-                name = str(entry.get("name") or f"server-{idx + 1}")
-                server = _normalize_server(name, entry, source_file, client, scope)
-                server.container_id = f"{container_id}[{idx}]"
-                server.raw_key = name
-                servers.append(server)
+            explicit = entry.get("name") if isinstance(entry, dict) else None
+            name = str(explicit or f"server-{idx + 1}")
+            server = _normalize_server(name, entry, source_file, client, scope)
+            server.container_id = f"{container_id}[{idx}]"
+            server.raw_key = name
+            servers.append(server)
     return servers
 
 
