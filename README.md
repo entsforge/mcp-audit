@@ -294,6 +294,10 @@ uv run pytest -v
 uv run ruff check src tests
 ```
 
+### Platform checks
+
+The [CI badge](https://github.com/entsforge/mcp-audit/actions/workflows/ci.yml) covers Ubuntu and Windows tests and a smoke test for the GitHub Action. [macOS checks](https://github.com/entsforge/mcp-audit/actions/workflows/macos-ci.yml) run separately on a daily schedule, on release publication, or on manual request. A queued macOS run leaves that commit unverified on macOS.
+
 ## License
 
 [MIT](https://github.com/entsforge/mcp-audit/blob/main/LICENSE)

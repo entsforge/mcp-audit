@@ -294,6 +294,10 @@ uv run pytest -v
 uv run ruff check src tests
 ```
 
+### 운영체제별 검증
+
+[CI 배지](https://github.com/entsforge/mcp-audit/actions/workflows/ci.yml)는 Ubuntu·Windows 테스트와 GitHub Action의 기본 동작 검사 결과를 표시합니다. [macOS 검사](https://github.com/entsforge/mcp-audit/actions/workflows/macos-ci.yml)는 매일 정기 실행하거나 릴리스가 게시될 때 또는 수동 요청 시 별도로 실행합니다. macOS 검사가 대기 중이면 해당 커밋의 macOS 동작은 아직 확인되지 않은 상태입니다.
+
 ## 라이선스
 
 [MIT](LICENSE)
